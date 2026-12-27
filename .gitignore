@@ -1,0 +1,21 @@
+# Python bytecode / caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+build/
+dist/
+
+# Local credentials and personal data - NEVER commit!
+mapillary.txt
+.env
+*.token
+*.gpx
+
+# App config/cache stored under XDG dirs (if run inside the repo)
+.config/
+.cache/
+settings.json
