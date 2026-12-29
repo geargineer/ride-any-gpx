@@ -48,6 +48,7 @@ from .free_roam import (
     enrich_node_elevations,
     fetch_osm_area,
     route_point_metrics,
+    route_project_point,
     route_tolerance_m,
 )
 from .osm_map import (
@@ -2735,15 +2736,84 @@ class DaumApp(tk.Tk):
             except Exception:
                 pass
 
-    def _set_free_roam_start_from_map_click(self) -> None:
-        latlon = self._fr_map_canvas_to_latlon(*self._fr_context_menu_xy or (0, 0))
-        if latlon is None or self.free_roam_network is None:
+    def _ensure_free_roam_start_area(self, lat: float, lon: float) -> None:
+        """Make sure OSM ways around the selected starting point get loaded."""
+        if self.free_roam_running:
             return
-        near = self.free_roam_network.nearest_point(*latlon)
+        if self._fr_area_covered(lat, lon):
+            return
+        if self._fr_load_inflight:
+            try:
+                self.after(
+                    600,
+                    lambda: self._ensure_free_roam_start_area(lat, lon)
+                    if not self.free_roam_running else None,
+                )
+            except Exception:
+                pass
+            return
+        view_center = self.free_roam_center or self._gpx_route_center() or (lat, lon)
+        self.free_roam_center = (view_center[0], view_center[1])
+        self._load_free_roam_area(
+            lat, lon, reset=self.free_roam_network is None,
+            view_center=view_center,
+        )
+
+    def _set_free_roam_start_from_map_click(self) -> None:
+        if self.free_roam_running:
+            messagebox.showinfo(
+                "Free-Roam", "Stop the running Free-Roam ride before setting a starting point."
+            )
+            return
+        latlon = self._fr_map_canvas_to_latlon(*self._fr_context_menu_xy or (0, 0))
+        if latlon is None:
+            return
+        lat, lon = latlon
+        # A click on/near the loaded GPX route always sets the start there,
+        # even when OSM ways for that part of the route are not loaded yet.
+        route = getattr(self, "gpx_route", None)
+        if route is not None and getattr(route, "points", None):
+            plat, plon, pdist, palong = route_project_point(lat, lon, route.points)
+            zoom = int(getattr(self, "_fr_map_zoom", 16))
+            m_per_px = 156543.03392 * max(0.1, math.cos(math.radians(lat))) / (2 ** zoom)
+            tol = max(300.0, 4.0 * m_per_px)
+            if pdist <= tol:
+                snapped = (float(plat), float(plon))
+                self._fr_start_point = snapped
+                self._fr_coords_auto_from_gpx = False
+                self.free_roam_lat_var.set(f"{snapped[0]:.6f}")
+                self.free_roam_lon_var.set(f"{snapped[1]:.6f}")
+                self._fr_view_auto_gpx = False
+                self._fr_gpx_map_mode = True
+                self._fr_gpx_route_left = False
+                self.free_roam_status_var.set(
+                    f"Starting point set on GPX route: {snapped[0]:.5f}, "
+                    f"{snapped[1]:.5f} ({palong/1000:.2f} km)."
+                )
+                self._log(
+                    f"Free-Roam starting point set on GPX route at "
+                    f"{snapped[0]:.5f}, {snapped[1]:.5f} ({palong/1000:.2f} km).",
+                    "ok",
+                )
+                self._fr_map_render_key = None
+                # Load OSM ways around the new start (merge into loaded graph
+                # or start fresh if nothing is loaded yet) and show the marker.
+                self._ensure_free_roam_start_area(snapped[0], snapped[1])
+                self._draw_free_roam_map(force_full=True)
+                return
+        net = self.free_roam_network
+        if net is None:
+            messagebox.showwarning(
+                "Starting point",
+                "No GPX route near this point and no OSM area loaded. "
+                "Use 'load OSM area here' first.",
+            )
+            return
+        near = net.nearest_point(lat, lon)
         if near is None or near[3] > 300.0:
             messagebox.showwarning(
                 "Starting point",
-                "No ridable OSM way within 300 m of that point. Load an OSM area covering it.",
+                "No GPX route or ridable OSM way within 300 m of that point.",
             )
             return
         self._fr_start_point = latlon
@@ -2757,6 +2827,7 @@ class DaumApp(tk.Tk):
             f"({near[3]:.0f} m to nearest ridable way)."
         )
         self._fr_map_render_key = None
+        self._ensure_free_roam_start_area(lat, lon)
         self._draw_free_roam_map(force_full=True)
 
     # --------------------------------------------------- free-roam ride logic
@@ -2836,11 +2907,25 @@ class DaumApp(tk.Tk):
             return
         near = net.nearest_point(*start)
         if near is None or near[3] > 300.0:
-            messagebox.showwarning(
-                "Starting point",
-                "No ridable OSM way within 300 m of the starting point. "
-                "Enter coordinates inside the loaded OSM area or reload it there.",
-            )
+            if self._fr_load_inflight:
+                messagebox.showinfo(
+                    "OSM data",
+                    "OSM ways around the starting point are still loading. "
+                    "Please try again in a moment.",
+                )
+            elif not self._fr_area_covered(start[0], start[1]):
+                self._ensure_free_roam_start_area(start[0], start[1])
+                messagebox.showinfo(
+                    "OSM data",
+                    "OSM ways around the starting point are being loaded. "
+                    "Press Start ride again once loading has finished.",
+                )
+            else:
+                messagebox.showwarning(
+                    "Starting point",
+                    "No ridable OSM way within 300 m of the starting point. "
+                    "Enable more highway types or choose another starting point.",
+                )
             return
         try:
             # Only the single next junction directly ahead that is visible in

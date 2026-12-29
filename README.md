@@ -432,9 +432,12 @@ before a ride starts, the live rider position while riding).
    for 7 days in `~/.cache/daum_ergometer/osm_ways`); further ways are
    prefetched in the background along the GPX route ahead and around the rider
    as needed, and merged into the loaded graph while riding. The start
-   lat/lon fields, **Load OSM area**, **Reload OSM**, **Use GPX start** and
-   right-click *load OSM area here* / *set starting point* remain available
-   in the **Free-Roam ride** section for manual starting points.
+   lat/lon fields, **Load OSM area**, **Reload OSM** and **Use GPX start**
+   remain available in the **Free-Roam ride** section for manual starting
+   points. Right-clicking the Free-Roam OSM map offers *set starting point*
+   anywhere along the loaded GPX route (the click snaps to the route and the
+   required OSM ways around it are loaded automatically) and *load OSM area
+   here* for a manual area.
 3. In **User data** -> **free-roam** choose the allowed OSM highway types
    (`motorway`, `trunk`, `primary`, `secondary`, `tertiary`, `unclassified`,
    `service`, `cycleway`), the Free-Roam way highlight color (**Choose

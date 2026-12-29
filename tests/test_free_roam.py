@@ -24,6 +24,7 @@ from daum_ergometer.free_roam import (
     fetch_osm_area,
     parse_overpass,
     route_point_metrics,
+    route_project_point,
     route_tolerance_m,
 )
 from daum_ergometer.gpx import GpxPoint
@@ -332,6 +333,15 @@ class GpxOverlayTests(unittest.TestCase):
         dist_off, _along = route_point_metrics(47.001, 8.001, pts)
         self.assertGreater(dist_off, 100.0)
         self.assertLess(dist_off, 120.0)
+
+    def test_project_point_onto_route_snaps_to_track(self) -> None:
+        pts = self.make_route()
+        # Click slightly north of the track between the first two vertices.
+        plat, plon, dist, along = route_project_point(47.0004, 8.0005, pts)
+        self.assertAlmostEqual(plat, 47.0, delta=1e-4)
+        self.assertAlmostEqual(plon, 8.0005, delta=1e-4)
+        self.assertLess(dist, 60.0)
+        self.assertAlmostEqual(along, 38.0, delta=3.0)
 
     def test_tolerance_allows_small_osm_offset(self) -> None:
         self.assertEqual(route_tolerance_m(0.0), 30.0)

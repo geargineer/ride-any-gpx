@@ -51,18 +51,22 @@ def default_osm_cache_dir() -> str:
     return os.path.join(base, "daum_ergometer", "osm_ways")
 
 
-def route_point_metrics(lat: float, lon: float, points: Sequence[GpxPoint]) -> Tuple[float, float]:
-    """Return (distance_m to polyline, distance_along_route_m of the projection).
+def route_project_point(
+    lat: float, lon: float, points: Sequence[GpxPoint]
+) -> Tuple[float, float, float, float]:
+    """Project a point onto a GPX polyline.
 
-    Used to keep the GPX reference line visible only while the rider is still
-    on/near the loaded GPX route, and to hide it as soon as they leave it.
+    Returns ``(proj_lat, proj_lon, distance_m, distance_along_route_m)`` where
+    the projected point lies on the nearest segment of the track.
     """
     if not points:
-        return float("inf"), 0.0
+        return lat, lon, float("inf"), 0.0
     m_per_lat = 111320.0
     m_per_lon = 111320.0 * max(0.2, math.cos(math.radians(lat)))
+    first = points[0]
     best_d2 = float("inf")
-    best_along = float(getattr(points[0], "distance_m", 0.0))
+    best_lat, best_lon = first.lat, first.lon
+    best_along = float(getattr(first, "distance_m", 0.0))
     prev = None
     for p in points:
         if prev is None:
@@ -84,10 +88,22 @@ def route_point_metrics(lat: float, lon: float, points: Sequence[GpxPoint]) -> T
         d2 = qx * qx + qy * qy
         if d2 < best_d2:
             best_d2 = d2
+            best_lat = prev.lat + (p.lat - prev.lat) * t
+            best_lon = prev.lon + (p.lon - prev.lon) * t
             seg_len = haversine_m(prev.lat, prev.lon, p.lat, p.lon)
             best_along = float(getattr(prev, "distance_m", 0.0)) + t * seg_len
         prev = p
-    return math.sqrt(max(0.0, best_d2)), best_along
+    return best_lat, best_lon, math.sqrt(max(0.0, best_d2)), best_along
+
+
+def route_point_metrics(lat: float, lon: float, points: Sequence[GpxPoint]) -> Tuple[float, float]:
+    """Return (distance_m to polyline, distance_along_route_m of the projection).
+
+    Used to keep the GPX reference line visible only while the rider is still
+    on/near the loaded GPX route, and to hide it as soon as they leave it.
+    """
+    _plat, _plon, dist, along = route_project_point(lat, lon, points)
+    return dist, along
 
 
 def route_tolerance_m(baseline_dist_m: float) -> float:
