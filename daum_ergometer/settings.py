@@ -6,6 +6,9 @@ import json
 import os
 from typing import Any, Dict
 
+import re
+
+from .free_roam import DEFAULT_ALLOWED_HIGHWAYS, DEFAULT_ROUTE_COLOR, HIGHWAY_TYPES
 from .resistance import (
     DEFAULT_FORMULA,
     DEFAULT_GRADE_WINDOW_M,
@@ -27,6 +30,10 @@ def config_path() -> str:
 DEFAULTS: Dict[str, Any] = {
     "last_gpx_dir": "",
     "last_gpx_file": "",
+    "route_color": DEFAULT_ROUTE_COLOR,
+    "free_roam": {
+        "allowed_highways": list(DEFAULT_ALLOWED_HIGHWAYS),
+    },
     "auto_load_last_gpx": False,
     "gpx_split_view": False,
     "gpx_center_map": True,
@@ -94,6 +101,18 @@ def load_settings() -> Dict[str, Any]:
     except Exception:
         data = {}
     settings = _deep_merge(DEFAULTS, data)
+    color = str(settings.get("route_color") or "")
+    if not re.fullmatch(r"#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{9}|[0-9a-fA-F]{12})", color):
+        settings["route_color"] = DEFAULT_ROUTE_COLOR
+    fr = settings.get("free_roam")
+    if not isinstance(fr, dict):
+        fr = {}
+        settings["free_roam"] = fr
+    highways = fr.get("allowed_highways")
+    if isinstance(highways, list):
+        fr["allowed_highways"] = [str(h) for h in highways if str(h) in HIGHWAY_TYPES]
+    else:
+        fr["allowed_highways"] = list(DEFAULT_ALLOWED_HIGHWAYS)
     alt = settings.get("altitude_resistance")
     if isinstance(alt, dict):
         if str(alt.get("formula", "")).strip() == LEGACY_DEFAULT_FORMULA:

@@ -33,6 +33,22 @@ tested without a bike.
   - **Virtual rider:** a software cyclist rides the GPX track at a fixed cadence
     and selectable gear, applying the resistance formula live; live views
     (profile, OSM, Mapillary, split view) update just like with a real bike.
+- **Free-Roam tab**
+  - Ride interactively on real OSM streets and cyclepaths around any coordinate.
+  - Loads ridable ways from the Overpass API with a 7-day disk cache; missing
+    node elevations are filled from the shared Open-Meteo / Copernicus DEM
+    elevation lookup (cached locally).
+  - Configurable allowed highway types (default: `primary`, `secondary`,
+    `tertiary`, `unclassified`, `service`, `cycleway`) and highlighted way color
+    (default light blue `#8fd3ff`, also used for GPX routes).
+  - Near junctions, numbered options `1`, `2`, ... appear clockwise starting
+    from the way you are on; press `0` to turn around (or click the buttons).
+  - Resistance uses the same global formula and Gaussian-averaged grade as GPX
+    routes; the virtual rider, Mapillary, webcam and IP-Radio follow the live
+    map position.
+  - Starting a ride begins CSV recording automatically; stopping releases
+    control and saves a GPX file with power, cadence, heart rate, grade and the
+    embedded OSM map data (`<daum:osm_map>`).
 - **IP-Radio**
   - New main tab listing internet radio stations for the currently selected map
     region (reverse-geocoded country/state plus nearby geo-tagged stations).
@@ -373,6 +389,46 @@ current step's target.
   (including **Refresh**) take effect immediately while riding. All live views
   (altitude profile, OSM map, Mapillary, split view) update during the ride.
 
+### Free-Roam
+
+The **Free-Roam** main tab lets you ride streets and cyclepaths on the OSM map
+without preparing a GPX route. Its layout matches the GPX **Split view** (OSM
+map + Mapillary side by side, compact altitude profile, live HEARTRATE/CADENCE
+and POWER/DIST/SPEED, right-hand Nearest webcam panel, crossing choices and
+ride/gear controls).
+
+1. Connect to the ergometer (real serial port, **SIMULATION**, or **VIRTUAL
+   RIDER**).
+2. Enter a starting latitude/longitude (or right-click the OSM map -> *load OSM
+   area here* / *set starting point*, or leave the fields empty to use the
+   current GPX map position) and press **Load OSM area**. Ways are fetched from
+   Overpass (`https://overpass-api.de/api/interpreter`, with a fallback server)
+   and cached for 7 days in `~/.cache/daum_ergometer/osm_ways`.
+3. In **User data** -> **free-roam** choose the allowed OSM highway types
+   (`motorway`, `trunk`, `primary`, `secondary`, `tertiary`, `unclassified`,
+   `service`, `cycleway`) and pick the highlight color with **Choose route
+   color**. Enabled ways are highlighted on the Free-Roam map; the color also
+   sets the GPX route line color. **Save locally** persists both settings.
+4. Press **Start ride**. The app takes ERG control (program 0), starts CSV
+   recording and adjusts resistance from the global formula using the
+   Gaussian-averaged grade at the current OSM map point (same averaging window
+   as GPX routes).
+5. Approaching a junction, the possible continuations are numbered `1`, `2`, ...
+   clockwise from the way you are riding (current way = `0`). Press the number
+   key or click the button to choose; press `0` to turn around. Distance
+   travelled while waiting at the junction is ignored.
+6. **Pause** sets 25 W, **Stop** releases control, stops the CSV recording and
+   writes a GPX file (`free_roam_*.gpx` in the recording folder) containing
+   `<power>`, `<cadence>`, `<hr>`, `<speed>`, `<grade>` and the OSM network in
+   `<daum:osm_map>` so the ride stays self-contained. **Save GPX...** exports
+   the current ride at any time.
+
+With **VIRTUAL RIDER** selected, **Start ride** uses the fixed cadence and gear
+rollouts from **Resistance Calculation** and applies the formula live using the
+current OSM grade. **W**/**Up**, **S**/**Down**, **0**..**9**, OSM/Mapillary
+refresh rates, auto tile downloads, Mapillary token, webcam and IP-Radio all
+work here as on the GPX tab.
+
 ### IP-Radio
 
 - The **IP-Radio** main tab shows internet radio stations for the currently
@@ -413,7 +469,8 @@ current step's target.
 - Person slot, age, gender, height, weight and body fat.
 - Coaching level and training frequency.
 - Power, pulse, time, distance and energy limits, plus virtual rider power.
-- **Save locally** keeps the values in `~/.config/daum_ergometer/settings.json`;
+- **Save locally** keeps the values (including the Free-Roam allowed highway
+  types and route/way color) in `~/.config/daum_ergometer/settings.json`;
   they are restored on the next start.
 - Send the profile to the cockpit (real connection) or read the current person/program.
 
@@ -694,7 +751,7 @@ headless server cannot create a Tk window.
 ## Tests
 
 The repository contains hardware-free tests for the protocol, simulator,
-workouts and recorder:
+workouts, recorder and Free-Roam graph:
 
 ```bash
 python3 -m unittest discover -s tests -v
@@ -711,7 +768,9 @@ The tests do not open a serial port and do not require a bike. They cover:
 - workout step lookup and JSON round-trip,
 - CSV/JSON recording,
 - GPX loading and grade-to-watts mapping,
-- OSM/OpenTopoMap tile bounds/zoom/download helper logic.
+- OSM/OpenTopoMap tile bounds/zoom/download helper logic,
+- Free-Roam Overpass parsing/caching, clockwise junction numbering, grade
+  profiles, crossing choices, GPX export and settings validation.
 
 The GUI itself needs a real Tkinter installation and a display; it is not
 covered by the headless tests.
@@ -734,13 +793,15 @@ daum-ergometer/
 │   ├── recorder.py              # CSV + JSON recording
 │   ├── workouts.py              # workout model and templates
 │   ├── gpx.py                   # GPX import and grade->watts mapping
+│   ├── free_roam.py             # Overpass OSM graph, junctions, GPX export
 │   ├── osm_map.py               # OpenTopoMap tile bounds/download/cache helpers
 │   ├── settings.py              # persistent UI settings (last GPX dir/dialog size)
 │   ├── ip_radio.py              # region-aware Radio Browser lookup + player
 │   ├── webcam.py                # nearest public webcam lookup + live JPEG
 │   └── gui.py                   # Tkinter GUI
 └── tests/
-    └── test_core.py             # hardware-free tests
+    ├── test_core.py             # hardware-free tests
+    └── test_free_roam.py        # Free-Roam graph/ride/settings tests
 ```
 
 ---

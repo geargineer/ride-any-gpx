@@ -1,0 +1,241 @@
+"""Hardware-free tests for interactive Free-Roam OSM riding."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from unittest.mock import patch
+
+from daum_ergometer.free_roam import (
+    DEFAULT_ALLOWED_HIGHWAYS,
+    DEFAULT_ROUTE_COLOR,
+    HIGHWAY_TYPES,
+    FreeRoamRide,
+    FreeRoamRouteAdapter,
+    OsmNetwork,
+    OsmNode,
+    OsmWay,
+    enrich_node_elevations,
+    fetch_osm_area,
+    parse_overpass,
+)
+from daum_ergometer.settings import DEFAULTS, load_settings
+
+
+class _IoMixin:
+    """Synthetic two-road junction with a 10% climb on the eastbound road."""
+
+    def make_network(self) -> OsmNetwork:
+        nodes = {
+            1: OsmNode(1, 47.0000, 7.9990, ele=100.0),
+            2: OsmNode(2, 47.0000, 8.0000, ele=100.0),
+            3: OsmNode(3, 47.0000, 8.0020, ele=140.0),
+            4: OsmNode(4, 47.0010, 8.0000, ele=100.0),
+            5: OsmNode(5, 46.9990, 8.0000, ele=100.0),
+        }
+        ways = {
+            10: OsmWay(10, "secondary", [1, 2, 3], name="East Road"),
+            20: OsmWay(20, "cycleway", [4, 2, 5], name="North-South Path"),
+            30: OsmWay(30, "footway", [2, 5], name="Footpath"),
+        }
+        return OsmNetwork(nodes, ways, list(DEFAULT_ALLOWED_HIGHWAYS))
+
+
+class OverpassTests(unittest.TestCase):
+    def test_parse_overpass_nodes_and_ways(self) -> None:
+        payload = {
+            "elements": [
+                {"type": "node", "id": 1, "lat": 47.0, "lon": 8.0,
+                 "tags": {"ele": "412.5"}},
+                {"type": "node", "id": 2, "lat": 47.0, "lon": 8.001},
+                {"type": "way", "id": 9, "nodes": [1, 2],
+                 "tags": {"highway": "cycleway", "name": "River",
+                          "oneway": "yes"}},
+                {"type": "way", "id": 10, "nodes": [1], "tags": {}},
+            ]
+        }
+        nodes, ways = parse_overpass(payload)
+        self.assertEqual(set(nodes), {1, 2})
+        self.assertEqual(nodes[1].ele, 412.5)
+        self.assertEqual(list(ways), [9])
+        self.assertTrue(ways[9].oneway)
+        self.assertEqual(ways[9].name, "River")
+
+    def test_fetch_osm_area_uses_disk_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = os.path.join(tmp, "osm_ways")
+            os.makedirs(cache)
+            from daum_ergometer import free_roam
+            gx = math.floor(8.0 / 0.018)
+            gy = math.floor(47.0 / 0.018)
+            cached = os.path.join(cache, f"area_{gx}_{gy}.json")
+            with open(cached, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "nodes": {"1": {"lat": 47.0, "lon": 8.0, "ele": 400.0},
+                              "2": {"lat": 47.0, "lon": 8.001, "ele": None}},
+                    "ways": {"9": {"id": 9, "highway": "cycleway",
+                                   "nodes": [1, 2], "name": "", "oneway": False}},
+                }, fh)
+            with patch.object(free_roam.urllib.request, "urlopen",
+                              side_effect=AssertionError("cache should prevent network")):
+                nodes, ways, path = fetch_osm_area(47.0, 8.0, cache_dir=cache)
+            self.assertEqual(path, cached)
+            self.assertEqual(nodes[1].ele, 400.0)
+            self.assertEqual(ways[9].highway, "cycleway")
+
+    def test_enrich_node_elevations_caches_results(self) -> None:
+        calls = []
+
+        def fake_fetcher(coords):
+            calls.append(list(coords))
+            return [450.0 + i for i in range(len(coords))], "Test DEM"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            nodes = {1: OsmNode(1, 47.0, 8.0), 2: OsmNode(2, 47.0001, 8.0)}
+            source = enrich_node_elevations(nodes, cache_dir=tmp, fetcher=fake_fetcher)
+            self.assertEqual(source, "Test DEM")
+            self.assertEqual([nodes[1].ele, nodes[2].ele], [450.0, 451.0])
+            again = {1: OsmNode(1, 47.0, 8.0), 2: OsmNode(2, 47.0001, 8.0)}
+            enrich_node_elevations(again, cache_dir=tmp, fetcher=fake_fetcher)
+            self.assertEqual([again[1].ele, again[2].ele], [450.0, 451.0])
+            self.assertEqual(len(calls), 1)
+
+
+class OsmNetworkTests(_IoMixin, unittest.TestCase):
+    def test_allowed_highways_are_configurable(self) -> None:
+        net = self.make_network()
+        self.assertEqual(len(net.allowed_way_list()), 2)
+        net.set_allowed_highways(["cycleway"])
+        self.assertEqual([w.id for w in net.allowed_way_list()], [20])
+
+    def test_crossing_options_numbered_clockwise_from_heading(self) -> None:
+        from daum_ergometer.free_roam import _cw_delta
+        net = self.make_network()
+        # Heading east (90 deg) arriving at node 2: straight east (90 deg) is
+        # option 1, south (180 deg) is option 2, north (0 deg) is option 3.
+        crossing = net.crossing_options(2, 90.0)
+        deltas = [_cw_delta(90.0, o.heading_deg) for o in crossing.options]
+        self.assertEqual(deltas, sorted(deltas))
+        self.assertEqual([o.number for o in crossing.options], [1, 2, 3])
+        # From east heading, U-turn west (270 deg) must be excluded.
+        for opt in crossing.options:
+            self.assertNotAlmostEqual(opt.heading_deg, 270.0, delta=1.0)
+        self.assertEqual(sum(1 for o in crossing.options if o.way_id == 20), 2)
+
+    def test_oneway_reverse_excluded(self) -> None:
+        nodes = {1: OsmNode(1, 47.0, 8.0), 2: OsmNode(2, 47.0, 8.001)}
+        net = OsmNetwork(nodes, {1: OsmWay(1, "cycleway", [1, 2], oneway=True)},
+                         ["cycleway"])
+        crossing = net.crossing_options(2, 90.0)
+        self.assertEqual(crossing.options, [])
+
+    def test_grade_profile_follows_connected_ways(self) -> None:
+        net = self.make_network()
+        pts, cur_d = net.grade_profile_points(10, 50.0, 1, 290.0)
+        self.assertGreater(len(pts), 2)
+        self.assertGreater(pts[-1].distance_m, 150.0)
+        self.assertGreater(cur_d, 0.0)
+
+
+class FreeRoamRideTests(_IoMixin, unittest.TestCase):
+    def test_advance_stops_at_junction_and_choose_continues(self) -> None:
+        net = self.make_network()
+        ride = FreeRoamRide(net, 47.0, 7.9995)  # ~55 m west of junction 2
+        self.assertEqual(ride.way_id, 10)
+        self.assertEqual(ride.direction, 1)
+        # Advance in small increments until the ride waits at the crossing.
+        for _ in range(20):
+            wait = ride.advance(10.0, power_w=120, cadence_rpm=90,
+                                heart_rate=110, speed_kmh=20, dt_s=0.5)
+            if wait:
+                break
+        self.assertTrue(ride.waiting)
+        self.assertIsNotNone(ride.crossing)
+        self.assertTrue(ride.crossing.options)
+        # Distance travelled while waiting is discarded.
+        traveled_before = ride.traveled_m
+        ride.advance(50.0)
+        self.assertAlmostEqual(ride.traveled_m, traveled_before)
+        # Choice 1 is a real branch (not U-turn).
+        self.assertTrue(ride.choose(1))
+        self.assertFalse(ride.waiting)
+        self.assertIsNone(ride.crossing)
+        self.assertFalse(ride.choose(99))
+        ride.advance(20.0)
+        self.assertGreater(ride.traveled_m, traveled_before)
+
+    def test_turn_around_reverses_grade(self) -> None:
+        net = self.make_network()
+        ride = FreeRoamRide(net, 47.0, 7.9995)
+        forward = ride.grade_pct(500.0)
+        self.assertGreater(forward, 1.0)
+        self.assertEqual(ride.way_id, 10)
+        # Enter crossing state then choose 0 (U-turn).
+        for _ in range(20):
+            if ride.advance(10.0):
+                break
+        self.assertTrue(ride.waiting)
+        self.assertTrue(ride.choose(0))
+        backward = ride.grade_pct(500.0)
+        self.assertLess(backward, -1.0)
+        self.assertLess(abs(backward + forward), 4.0)
+
+    def test_samples_and_gpx_export(self) -> None:
+        net = self.make_network()
+        ride = FreeRoamRide(net, 47.0, 7.9995)
+        for i in range(4):
+            ride.advance(8.0, power_w=125 + 5 * i, cadence_rpm=90,
+                         heart_rate=120 + i, speed_kmh=20.0,
+                         grade_pct=2.5, dt_s=0.5)
+        xml_text = ride.to_gpx(name="Test <Free> Roam")
+        root = ET.fromstring(xml_text)
+        ns = {"g": "http://www.topografix.com/GPX/1/1"}
+        self.assertEqual(len(root.findall(".//g:trkpt", ns)), len(ride.samples))
+        extensions = root.findall(".//g:extensions", ns)
+        texts = [ET.tostring(e, encoding="unicode") for e in extensions]
+        self.assertTrue(any("power" in t for t in texts))
+        self.assertTrue(any("allowed_highways" in t for t in texts))
+        self.assertEqual(root.find(".//g:name", ns).text, "Test <Free> Roam")
+
+    def test_route_adapter_exposes_grade(self) -> None:
+        net = self.make_network()
+        ride = FreeRoamRide(net, 47.0, 7.9995)
+        adapter = FreeRoamRouteAdapter(ride)
+        self.assertEqual(adapter.total_distance_m, 0.0)
+        self.assertAlmostEqual(adapter.grade_at_distance(0.0, 500.0),
+                               ride.grade_pct(500.0))
+        point = adapter.point_at_distance(0.0)
+        self.assertAlmostEqual(point.lat, ride.position().lat)
+
+
+class FreeRoamSettingsTests(unittest.TestCase):
+    def test_defaults(self) -> None:
+        self.assertEqual(DEFAULTS["route_color"], DEFAULT_ROUTE_COLOR)
+        self.assertEqual(set(DEFAULTS["free_roam"]["allowed_highways"]),
+                         set(DEFAULT_ALLOWED_HIGHWAYS))
+        self.assertEqual(set(HIGHWAY_TYPES), {
+            "motorway", "trunk", "primary", "secondary",
+            "tertiary", "unclassified", "service", "cycleway",
+        })
+
+    def test_load_settings_validates_color_and_highways(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "daum_ergometer", "settings.json")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "route_color": "not-a-color",
+                    "free_roam": {"allowed_highways": ["cycleway", "bogus"]},
+                }, fh)
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}):
+                settings = load_settings()
+            self.assertEqual(settings["route_color"], DEFAULT_ROUTE_COLOR)
+            self.assertEqual(settings["free_roam"]["allowed_highways"], ["cycleway"])
+
+
+if __name__ == "__main__":
+    unittest.main()

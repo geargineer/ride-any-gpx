@@ -1,0 +1,874 @@
+"""Interactive free-roaming on OpenStreetMap ways.
+
+This module is stdlib-only.  It loads ridable OSM ``highway`` ways around a
+starting coordinate (Overpass API with an on-disk cache), keeps a lightweight
+node/way graph, finds junctions and clockwise continuation options, computes
+grade from the same Gaussian averaging used by GPX routes, and exports the
+ridden path as a GPX 1.1 file containing power, cadence, heart rate and the OSM
+map data used.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import threading
+import time
+import urllib.parse
+import urllib.request
+import xml.sax.saxutils as saxutils
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from .gpx import GpxPoint, gaussian_grade_pct, haversine_m
+from .resistance import DEFAULT_GRADE_WINDOW_M
+
+HIGHWAY_TYPES: Tuple[str, ...] = (
+    "motorway", "trunk", "primary", "secondary",
+    "tertiary", "unclassified", "service", "cycleway",
+)
+DEFAULT_ALLOWED_HIGHWAYS: Tuple[str, ...] = (
+    "primary", "secondary", "tertiary", "unclassified", "service", "cycleway",
+)
+DEFAULT_ROUTE_COLOR = "#8fd3ff"  # light blue, as previously used for GPX routes
+
+OVERPASS_URLS: Tuple[str, ...] = (
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+)
+OVERPASS_USER_AGENT = "DaumErgometerFreeRoam/1.0 (+https://openstreetmap.org)"
+OSM_AREA_RADIUS_DEG = 0.009  # ~1 km north/south, ~0.7-1 km east/west
+CACHE_MAX_AGE_S = 7 * 24 * 3600
+APPROACH_M = 40.0  # show numbered options when this close to a junction
+
+
+def default_osm_cache_dir() -> str:
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    return os.path.join(base, "daum_ergometer", "osm_ways")
+
+
+def _bearing(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dlon = math.radians(lon2 - lon1)
+    x = math.sin(dlon) * math.cos(phi2)
+    y = math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(dlon)
+    return (math.degrees(math.atan2(x, y)) + 360.0) % 360.0
+
+
+def _cw_delta(from_deg: float, to_deg: float) -> float:
+    d = (float(to_deg) - float(from_deg)) % 360.0
+    return 0.0 if d >= 359.9 else d
+
+
+def _angle_diff(a: float, b: float) -> float:
+    d = _cw_delta(a, b)
+    return min(d, 360.0 - d)
+
+
+def _normalize_highways(values: Iterable[str]) -> set[str]:
+    return {str(v).strip().lower() for v in values if str(v).strip()}
+
+
+def _way_highways(tag: str) -> set[str]:
+    return {part.strip().lower() for part in str(tag or "").split(";") if part.strip()}
+
+
+@dataclass
+class OsmNode:
+    id: int
+    lat: float
+    lon: float
+    ele: Optional[float] = None
+
+
+@dataclass
+class OsmWay:
+    id: int
+    highway: str
+    nodes: List[int]
+    name: str = ""
+    oneway: bool = False
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "highway": self.highway, "nodes": list(self.nodes),
+            "name": self.name, "oneway": bool(self.oneway),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "OsmWay":
+        return cls(
+            id=int(data["id"]), highway=str(data.get("highway", "")),
+            nodes=[int(n) for n in data.get("nodes", [])],
+            name=str(data.get("name") or ""),
+            oneway=bool(data.get("oneway", False)),
+        )
+
+
+def build_overpass_query(lat: float, lon: float, radius_deg: float = OSM_AREA_RADIUS_DEG) -> str:
+    s = max(-85.0, lat - radius_deg)
+    n = min(85.0, lat + radius_deg)
+    lon_pad = radius_deg / max(0.2, math.cos(math.radians(lat)))
+    w = max(-180.0, lon - lon_pad)
+    e = min(180.0, lon + lon_pad)
+    return (
+        "[out:json][timeout:25];\n"
+        f"way[highway]({s:.6f},{w:.6f},{n:.6f},{e:.6f});\n"
+        "(._;>;);\nout body;"
+    )
+
+
+def parse_overpass(payload: dict) -> Tuple[Dict[int, OsmNode], Dict[int, OsmWay]]:
+    """Parse an Overpass ``[out:json]`` response into nodes and ways."""
+    nodes: Dict[int, OsmNode] = {}
+    ways: Dict[int, OsmWay] = {}
+    for elem in payload.get("elements", []):
+        if not isinstance(elem, dict):
+            continue
+        kind = elem.get("type")
+        try:
+            eid = int(elem["id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if kind == "node":
+            try:
+                lat, lon = float(elem["lat"]), float(elem["lon"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            tags = elem.get("tags") or {}
+            ele = None
+            try:
+                ele = float(tags.get("ele"))
+            except (TypeError, ValueError):
+                pass
+            nodes[eid] = OsmNode(id=eid, lat=lat, lon=lon, ele=ele)
+        elif kind == "way":
+            tags = elem.get("tags") or {}
+            highway = str(tags.get("highway") or "")
+            raw_nodes = elem.get("nodes") or []
+            if not highway or len(raw_nodes) < 2:
+                continue
+            try:
+                node_ids = [int(n) for n in raw_nodes]
+            except (TypeError, ValueError):
+                continue
+            ways[eid] = OsmWay(
+                id=eid, highway=highway, nodes=node_ids,
+                name=str(tags.get("name") or ""),
+                oneway=str(tags.get("oneway", "")).lower() in ("yes", "true", "1"),
+            )
+    return nodes, ways
+
+
+def fetch_osm_area(
+    lat: float, lon: float, radius_deg: float = OSM_AREA_RADIUS_DEG,
+    cache_dir: Optional[str] = None, force: bool = False,
+    timeout: float = 25.0,
+) -> Tuple[Dict[int, OsmNode], Dict[int, OsmWay], str]:
+    """Fetch OSM nodes/ways around a point, with an on-disk JSON cache."""
+    cache_dir = cache_dir or default_osm_cache_dir()
+    os.makedirs(cache_dir, exist_ok=True)
+    # Bucket by ~2 km grid so nearby positions share the cached area.
+    gx, gy = int(math.floor(lon / 0.018)), int(math.floor(lat / 0.018))
+    path = os.path.join(cache_dir, f"area_{gx}_{gy}.json")
+    if not force and os.path.exists(path):
+        try:
+            if time.time() - os.path.getmtime(path) < CACHE_MAX_AGE_S:
+                with open(path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                nodes = {int(k): OsmNode(
+                    id=int(k), lat=float(v["lat"]), lon=float(v["lon"]),
+                    ele=v.get("ele"),
+                ) for k, v in data.get("nodes", {}).items()}
+                ways = {int(k): OsmWay.from_dict(v) for k, v in data.get("ways", {}).items()}
+                if nodes and ways:
+                    return nodes, ways, path
+        except Exception:
+            pass
+
+    query = build_overpass_query(lat, lon, radius_deg)
+    body = urllib.parse.urlencode({"data": query}).encode("utf-8")
+    errors: List[str] = []
+    payload = None
+    for url in OVERPASS_URLS:
+        try:
+            req = urllib.request.Request(
+                url, data=body,
+                headers={"User-Agent": OVERPASS_USER_AGENT,
+                         "Content-Type": "application/x-www-form-urlencoded"},
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            break
+        except Exception as exc:
+            errors.append(f"{url}: {exc}")
+    if payload is None:
+        raise RuntimeError("Overpass API unavailable (" + "; ".join(errors) + ")")
+
+    nodes, ways = parse_overpass(payload)
+    data = {
+        "fetched_at": time.time(),
+        "nodes": {str(n.id): {"lat": n.lat, "lon": n.lon, "ele": n.ele}
+                  for n in nodes.values()},
+        "ways": {str(w.id): w.to_dict() for w in ways.values()},
+    }
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, separators=(",", ":"))
+    os.replace(tmp, path)
+    return nodes, ways, path
+
+
+def enrich_node_elevations(
+    nodes: Dict[int, OsmNode],
+    cache_dir: Optional[str] = None,
+    fetcher: Optional[Callable[[List[Tuple[float, float]]], Tuple[List[float], str]]] = None,
+) -> str:
+    """Fill missing node elevations using the shared GPX elevation lookup.
+
+    Results are cached on disk per rounded coordinate so panning/restarting
+    does not repeatedly hammer the elevation API.
+    """
+    cache_dir = cache_dir or default_osm_cache_dir()
+    os.makedirs(cache_dir, exist_ok=True)
+    elev_cache_path = os.path.join(cache_dir, "elevations.json")
+    cache: Dict[str, float] = {}
+    if os.path.exists(elev_cache_path):
+        try:
+            with open(elev_cache_path, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                cache = {str(k): float(v) for k, v in loaded.items()}
+        except Exception:
+            cache = {}
+    missing = []
+    for node in nodes.values():
+        key = f"{node.lat:.6f},{node.lon:.6f}"
+        cached = cache.get(key)
+        if cached is not None:
+            node.ele = cached
+        elif node.ele is None:
+            missing.append((node, key))
+    if not missing:
+        return "cached / GPX"
+    if fetcher is None:
+        from .gpx import _elevations_from_open_meteo
+        fetcher = _elevations_from_open_meteo
+    source = "Open-Meteo / Copernicus DEM"
+    for start in range(0, len(missing), 100):
+        chunk = missing[start:start + 100]
+        try:
+            values, source = fetcher([(n.lat, n.lon) for n, _ in chunk])
+        except Exception:
+            break
+        for (node, key), value in zip(chunk, values):
+            node.ele = float(value)
+            cache[key] = float(value)
+    try:
+        tmp = elev_cache_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(cache, fh, separators=(",", ":"))
+        os.replace(tmp, elev_cache_path)
+    except OSError:
+        pass
+    return source
+
+
+@dataclass
+class CrossingOption:
+    number: int
+    way_id: int
+    direction: int  # +1 = along way.nodes forward, -1 = backward
+    node_id: int
+    heading_deg: float
+    label: str = ""
+
+    @property
+    def display(self) -> str:
+        return f"{self.number}: {self.label or 'way'}"
+
+
+@dataclass
+class Crossing:
+    node_id: int
+    current_heading_deg: float
+    options: List[CrossingOption] = field(default_factory=list)
+
+
+@dataclass
+class FreeRoamSample:
+    lat: float
+    lon: float
+    ele: float
+    timestamp: str
+    power_w: float
+    cadence_rpm: float
+    heart_rate: int
+    speed_kmh: float
+    grade_pct: float
+    way_id: int
+    node_id: Optional[int] = None
+    highway: str = ""
+    name: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "lat": round(self.lat, 7), "lon": round(self.lon, 7),
+            "ele": round(self.ele, 2), "time": self.timestamp,
+            "power_w": round(self.power_w, 1),
+            "cadence_rpm": round(self.cadence_rpm, 1),
+            "heart_rate": self.heart_rate,
+            "speed_kmh": round(self.speed_kmh, 1),
+            "grade_pct": round(self.grade_pct, 2),
+            "way_id": self.way_id, "node_id": self.node_id,
+            "highway": self.highway, "name": self.name,
+        }
+
+
+class OsmNetwork:
+    """Ridable subset of an OSM way graph."""
+
+    def __init__(
+        self,
+        nodes: Optional[Dict[int, OsmNode]] = None,
+        ways: Optional[Dict[int, OsmWay]] = None,
+        allowed_highways: Optional[Iterable[str]] = None,
+        elevation_source: str = "",
+    ) -> None:
+        self.nodes: Dict[int, OsmNode] = dict(nodes or {})
+        self.ways: Dict[int, OsmWay] = dict(ways or {})
+        self.allowed_highways = _normalize_highways(
+            allowed_highways if allowed_highways is not None else DEFAULT_ALLOWED_HIGHWAYS
+        )
+        self.elevation_source = elevation_source
+        self._way_s: Dict[int, List[float]] = {}
+        self._node_ways: Dict[int, List[Tuple[int, int]]] = {}
+        self._rebuild()
+
+    def _rebuild(self) -> None:
+        self._way_s.clear()
+        self._node_ways.clear()
+        for wid, way in self.ways.items():
+            if not self.way_allowed(way):
+                continue
+            coords = self.way_coords(way)
+            s = [0.0]
+            for (la1, lo1), (la2, lo2) in zip(coords, coords[1:]):
+                s.append(s[-1] + haversine_m(la1, lo1, la2, lo2))
+            self._way_s[wid] = s
+            for idx, nid in enumerate(way.nodes):
+                if nid in self.nodes:
+                    self._node_ways.setdefault(nid, []).append((wid, idx))
+
+    def way_allowed(self, way: OsmWay) -> bool:
+        return bool(_way_highways(way.highway) & self.allowed_highways)
+
+    def set_allowed_highways(self, values: Iterable[str]) -> None:
+        self.allowed_highways = _normalize_highways(values)
+        self._rebuild()
+
+    def allowed_way_list(self) -> List[OsmWay]:
+        return [w for w in self.ways.values()
+                if self.way_allowed(w) and len(self._way_s.get(w.id, [])) == len(w.nodes) >= 2]
+
+    def way_coords(self, way: OsmWay) -> List[Tuple[float, float]]:
+        return [(self.nodes[n].lat, self.nodes[n].lon) for n in way.nodes if n in self.nodes]
+
+    def way_length_m(self, way_id: int) -> float:
+        s = self._way_s.get(way_id)
+        return s[-1] if s else 0.0
+
+    def is_decision_node(self, node_id: int) -> bool:
+        refs = self._node_ways.get(node_id, [])
+        if not refs:
+            return False
+        distinct_ways = {wid for wid, _ in refs}
+        if len(distinct_ways) >= 2:
+            return True
+        # Dead end of a ridable way: still needs a turn-around option.
+        wid, idx = refs[0]
+        way = self.ways.get(wid)
+        return bool(way and (idx == 0 or idx == len(way.nodes) - 1))
+
+    def node_distance_on_way(self, way_id: int, node_id: int) -> Optional[float]:
+        way = self.ways.get(way_id)
+        if way is None:
+            return None
+        s = self._way_s.get(way_id)
+        if s is None:
+            return None
+        try:
+            idx = way.nodes.index(node_id)
+        except ValueError:
+            return None
+        return s[idx] if idx < len(s) else None
+
+    def point_on_way(self, way_id: int, pos_m: float) -> Optional[Tuple[float, float, float]]:
+        """Return (lat, lon, ele) interpolated along ``way_id`` at ``pos_m``."""
+        way = self.ways.get(way_id)
+        s = self._way_s.get(way_id)
+        if way is None or not s or len(s) != len(way.nodes):
+            return None
+        pos_m = max(0.0, min(s[-1], float(pos_m)))
+        for i in range(1, len(s)):
+            if pos_m <= s[i] or i == len(s) - 1:
+                span = max(1e-6, s[i] - s[i - 1])
+                t = (pos_m - s[i - 1]) / span
+                a = self.nodes.get(way.nodes[i - 1])
+                b = self.nodes.get(way.nodes[i])
+                if a is None or b is None:
+                    return None
+                ea = a.ele if a.ele is not None else 0.0
+                eb = b.ele if b.ele is not None else 0.0
+                return (a.lat + (b.lat - a.lat) * t,
+                        a.lon + (b.lon - a.lon) * t,
+                        ea + (eb - ea) * t)
+        return None
+
+    def nearest_point(
+        self, lat: float, lon: float
+    ) -> Optional[Tuple[int, int, float, float]]:
+        """Return (way_id, direction, pos_m, distance_m) of nearest allowed way.
+
+        ``direction`` is the way direction closest to north-ish tie-breaking;
+        the caller may flip it based on heading.
+        """
+        best = None
+        for way in self.allowed_way_list():
+            s = self._way_s[way.id]
+            coords = self.way_coords(way)
+            for i in range(1, len(coords)):
+                la1, lo1 = coords[i - 1]
+                la2, lo2 = coords[i]
+                seg = s[i] - s[i - 1]
+                if seg <= 1e-6:
+                    continue
+                # Local equirectangular projection for projection parameter.
+                cos_lat = max(0.1, math.cos(math.radians(lat)))
+                dx = (lo2 - lo1) * cos_lat
+                dy = la2 - la1
+                px = (lon - lo1) * cos_lat
+                py = lat - la1
+                den = dx * dx + dy * dy
+                t = 0.0 if den <= 1e-12 else max(0.0, min(1.0, (px * dx + py * dy) / den))
+                plat = la1 + (la2 - la1) * t
+                plon = lo1 + (lo2 - lo1) * t
+                d = haversine_m(lat, lon, plat, plon)
+                if best is None or d < best[3]:
+                    best = (way.id, 1, s[i - 1] + seg * t, d)
+        return best
+
+    def crossing_options(
+        self, node_id: int, current_heading_deg: float,
+        incoming_way_id: Optional[int] = None,
+    ) -> Crossing:
+        """Outgoing ways at ``node_id``, numbered clockwise from current heading.
+
+        The reverse along the current way is excluded (it is choice 0 = U-turn).
+        """
+        node = self.nodes.get(node_id)
+        if node is None:
+            return Crossing(node_id, current_heading_deg)
+        legs: List[Tuple[float, int, int, str]] = []
+        seen = set()
+        for wid, idx in self._node_ways.get(node_id, []):
+            way = self.ways.get(wid)
+            if way is None or not self.way_allowed(way):
+                continue
+            for direction, next_idx in ((1, idx + 1), (-1, idx - 1)):
+                if not (0 <= next_idx < len(way.nodes)):
+                    continue
+                other = self.nodes.get(way.nodes[next_idx])
+                if other is None:
+                    continue
+                key = (wid, direction)
+                if key in seen:
+                    continue
+                seen.add(key)
+                heading = _bearing(node.lat, node.lon, other.lat, other.lon)
+                delta = _cw_delta(current_heading_deg, heading)
+                if 165.0 <= delta <= 195.0:
+                    continue  # essentially back the way we came -> option 0
+                label = way.name or way.highway
+                if way.oneway and direction < 0:
+                    continue  # do not route against one-way restrictions
+                legs.append((delta, wid, direction, label))
+        legs.sort(key=lambda item: item[0])
+        options = [
+            CrossingOption(number=i, way_id=wid, direction=direction,
+                           node_id=node_id, heading_deg=(current_heading_deg + delta) % 360.0,
+                           label=label)
+            for i, (delta, wid, direction, label) in enumerate(legs, 1)
+        ]
+        return Crossing(node_id, current_heading_deg, options)
+
+    def _walk_profile(
+        self, way_id: int, pos_m: float, direction: int, reach_m: float
+    ) -> List[Tuple[float, float, float]]:
+        """Walk ``reach_m`` along the graph in one direction, preferring straight ahead."""
+        way = self.ways.get(way_id)
+        s = self._way_s.get(way_id)
+        if way is None or not s or len(s) != len(way.nodes):
+            return []
+        pos_m = max(0.0, min(s[-1], float(pos_m)))
+        first = self.point_on_way(way_id, pos_m)
+        if first is None:
+            return []
+        coords: List[Tuple[float, float, float]] = [first]
+        cur_way, cur_dir, cur_pos = way_id, 1 if direction >= 0 else -1, pos_m
+        traveled = 0.0
+        last_node: Optional[int] = None
+        for _ in range(2000):
+            way = self.ways.get(cur_way)
+            s = self._way_s.get(cur_way)
+            if way is None or not s or len(s) != len(way.nodes):
+                break
+            if cur_dir > 0:
+                next_idx = next((i for i, sv in enumerate(s) if sv > cur_pos + 1e-4), None)
+            else:
+                next_idx = next(
+                    (i for i in range(len(s) - 1, -1, -1) if s[i] < cur_pos - 1e-4), None
+                )
+            if next_idx is None:
+                end_node = way.nodes[-1] if cur_dir > 0 else way.nodes[0]
+                if end_node == last_node:
+                    break
+                prev = coords[-2] if len(coords) >= 2 else coords[0]
+                heading = _bearing(prev[0], prev[1], coords[-1][0], coords[-1][1])
+                crossing = self.crossing_options(end_node, heading)
+                if not crossing.options:
+                    break
+                opt = crossing.options[0]  # straight-ahead continuation
+                s_node = self.node_distance_on_way(opt.way_id, end_node)
+                if s_node is None:
+                    break
+                cur_way, cur_dir, cur_pos = opt.way_id, opt.direction, s_node
+                last_node = end_node
+                continue
+            nid = way.nodes[next_idx]
+            seg = abs(s[next_idx] - cur_pos)
+            node = self.nodes.get(nid)
+            if node is None:
+                break
+            coords.append((node.lat, node.lon,
+                           node.ele if node.ele is not None else coords[-1][2]))
+            traveled += seg
+            cur_pos = s[next_idx]
+            if traveled >= reach_m:
+                break
+            if self.is_decision_node(nid):
+                prev = coords[-2] if len(coords) >= 2 else coords[0]
+                heading = _bearing(prev[0], prev[1], node.lat, node.lon)
+                crossing = self.crossing_options(nid, heading)
+                if crossing.options:
+                    opt = crossing.options[0]
+                    s_node = self.node_distance_on_way(opt.way_id, nid)
+                    if s_node is not None:
+                        cur_way, cur_dir, cur_pos = opt.way_id, opt.direction, s_node
+                        last_node = nid
+        return coords
+
+    def grade_profile_points(
+        self, way_id: int, pos_m: float, direction: int, reach_m: float
+    ) -> Tuple[List[GpxPoint], float]:
+        """Build a centred elevation profile in travel direction around ``pos_m``.
+
+        Returns (points, distance_of_current_position_in_profile). The profile
+        follows connected ridable ways straight ahead in both directions so
+        Gaussian averaging over 100-3000 m has data even when OSM ways are short.
+        """
+        fwd = self._walk_profile(way_id, pos_m, direction, reach_m)
+        if not fwd:
+            return [], 0.0
+        bwd = self._walk_profile(way_id, pos_m, -direction, reach_m)
+        coords = list(reversed(bwd[1:])) + fwd if len(bwd) > 1 else fwd
+        points: List[GpxPoint] = []
+        cur_pos_distance = 0.0
+        for i, (lat, lon, ele) in enumerate(coords):
+            if points:
+                dist = haversine_m(points[-1].lat, points[-1].lon, lat, lon)
+                if dist < 0.1:
+                    continue
+                total = points[-1].distance_m + dist
+            else:
+                total = 0.0
+            if i == (len(bwd) - 1 if len(bwd) > 1 else 0):
+                cur_pos_distance = total
+            points.append(GpxPoint(lat=lat, lon=lon, ele=ele, distance_m=total))
+        return points, cur_pos_distance
+
+    def to_dict(self) -> dict:
+        return {
+            "allowed_highways": sorted(self.allowed_highways),
+            "elevation_source": self.elevation_source,
+            "nodes": {str(n.id): {"lat": n.lat, "lon": n.lon, "ele": n.ele}
+                      for n in self.nodes.values()},
+            "ways": {str(w.id): w.to_dict() for w in self.ways.values()},
+        }
+
+
+class FreeRoamRide:
+    """State machine for one interactive free-roam ride."""
+
+    def __init__(
+        self,
+        network: OsmNetwork,
+        start_lat: float,
+        start_lon: float,
+        start_heading_deg: Optional[float] = None,
+        approach_m: float = APPROACH_M,
+    ) -> None:
+        if not network.allowed_way_list():
+            raise ValueError("No ridable OSM ways available; enable more highway types or reload map data.")
+        near = network.nearest_point(start_lat, start_lon)
+        if near is None:
+            raise ValueError("No ridable OSM way near the selected starting point.")
+        self.network = network
+        self.approach_m = max(10.0, float(approach_m))
+        self.way_id, self.direction, self.pos_m, _ = near
+        if start_heading_deg is not None:
+            # Choose direction whose forward bearing is closer to the heading.
+            fwd = self._way_heading(1)
+            bwd = self._way_heading(-1)
+            if bwd is not None and (fwd is None or
+                    _angle_diff(float(start_heading_deg), bwd)
+                    < _angle_diff(float(start_heading_deg), fwd)):
+                self.direction = -1
+                self.pos_m = network.way_length_m(self.way_id) - self.pos_m
+        self.traveled_m = 0.0
+        self.elapsed_s = 0.0
+        self.started_at = datetime.now(timezone.utc)
+        self.samples: List[FreeRoamSample] = []
+        self.crossing: Optional[Crossing] = None
+        self.waiting = False
+        self.last_junction_node: Optional[int] = None
+        self._last_sample_m = -1e9
+        self._lock = threading.RLock()
+
+    def _way_heading(self, direction: int) -> Optional[float]:
+        way = self.network.ways.get(self.way_id)
+        if way is None:
+            return None
+        p0 = self.network.point_on_way(self.way_id, self.pos_m)
+        if p0 is None:
+            return None
+        target = max(0.0, min(self.network.way_length_m(self.way_id),
+                              self.pos_m + direction * 20.0))
+        p1 = self.network.point_on_way(self.way_id, target)
+        if p1 is None or (abs(p1[0] - p0[0]) < 1e-8 and abs(p1[1] - p0[1]) < 1e-8):
+            return None
+        return _bearing(p0[0], p0[1], p1[0], p1[1])
+
+    def heading_deg(self) -> float:
+        h = self._way_heading(self.direction)
+        return 0.0 if h is None else h
+
+    def position(self, with_grade: bool = True, window_m: float = DEFAULT_GRADE_WINDOW_M):
+        """Return a ``GpxPoint``-like current position (lat, lon, ele, distance, grade)."""
+        with self._lock:
+            xyz = self.network.point_on_way(self.way_id, self.pos_m)
+            if xyz is None:
+                return GpxPoint(lat=0.0, lon=0.0, ele=0.0)
+            grade = self.grade_pct(window_m) if with_grade else 0.0
+            return GpxPoint(
+                lat=xyz[0], lon=xyz[1], ele=xyz[2],
+                distance_m=self.traveled_m, grade_pct=grade,
+            )
+
+    def grade_pct(self, window_m: float = DEFAULT_GRADE_WINDOW_M) -> float:
+        """Gaussian-averaged grade in travel direction, same as GPX routes."""
+        with self._lock:
+            reach = max(60.0, float(window_m) / 2.0 + 40.0)
+            pts, cur_d = self.network.grade_profile_points(
+                self.way_id, self.pos_m, self.direction, reach
+            )
+            if len(pts) < 2:
+                return 0.0
+            return gaussian_grade_pct(pts, cur_d, window_m)
+
+    def _next_decision(self) -> Tuple[Optional[int], float]:
+        way = self.network.ways.get(self.way_id)
+        if way is None:
+            return None, float("inf")
+        s = self.network._way_s.get(self.way_id)
+        if not s:
+            return None, float("inf")
+        candidates = []
+        for idx, nid in enumerate(way.nodes):
+            if not self.network.is_decision_node(nid):
+                continue
+            if idx >= len(s):
+                continue
+            delta = (s[idx] - self.pos_m) * self.direction
+            if delta > 0.5 and nid != self.last_junction_node:
+                candidates.append((delta, nid))
+        if not candidates:
+            return None, float("inf")
+        candidates.sort()
+        return candidates[0][1], candidates[0][0]
+
+    def _refresh_crossing(self, node_id: int) -> None:
+        heading = self.heading_deg()
+        self.crossing = self.network.crossing_options(
+            node_id, heading, incoming_way_id=self.way_id
+        )
+        # 0 is always U-turn on the current way; 1..N are clockwise options.
+
+    def advance(
+        self,
+        distance_m: float,
+        power_w: float = 0.0,
+        cadence_rpm: float = 0.0,
+        heart_rate: int = 0,
+        speed_kmh: float = 0.0,
+        grade_pct: float = 0.0,
+        dt_s: float = 0.0,
+    ) -> bool:
+        """Advance by ``distance_m``.  Returns True if waiting at a junction."""
+        with self._lock:
+            distance_m = max(0.0, float(distance_m))
+            self.elapsed_s += max(0.0, float(dt_s))
+            if self.waiting:
+                self._record_sample(power_w, cadence_rpm, heart_rate, speed_kmh, grade_pct)
+                return True
+            node_id, dist = self._next_decision()
+            if node_id is not None and dist <= self.approach_m and self.crossing is None:
+                self._refresh_crossing(node_id)
+            step = distance_m
+            if node_id is not None and step >= dist - 0.5:
+                step = max(0.0, dist - 0.5)
+                self.pos_m += self.direction * step
+                self.traveled_m += step
+                if self.crossing is None:
+                    self._refresh_crossing(node_id)
+                self.waiting = True
+                self._record_sample(power_w, cadence_rpm, heart_rate, speed_kmh, grade_pct)
+                return True
+            self.pos_m += self.direction * step
+            self.traveled_m += step
+            length = self.network.way_length_m(self.way_id)
+            if length > 0:
+                self.pos_m = max(0.0, min(length, self.pos_m))
+            self._record_sample(power_w, cadence_rpm, heart_rate, speed_kmh, grade_pct)
+            return False
+
+    def choose(self, number: int) -> bool:
+        """0 = turn around; 1..N = take the numbered crossing option."""
+        with self._lock:
+            crossing = self.crossing
+            if crossing is None:
+                return False
+            node_id = crossing.node_id
+            if number == 0:
+                self.direction = -self.direction
+                self.last_junction_node = None  # U-turn leads back to previous node
+            else:
+                if number < 1 or number > len(crossing.options):
+                    return False
+                opt = crossing.options[number - 1]
+                s_node = self.network.node_distance_on_way(opt.way_id, node_id)
+                if s_node is None:
+                    return False
+                self.way_id = opt.way_id
+                self.direction = opt.direction
+                self.pos_m = max(0.0, min(self.network.way_length_m(opt.way_id),
+                                          s_node + opt.direction * 1.0))
+                self.last_junction_node = node_id
+            self.crossing = None
+            self.waiting = False
+            self._last_sample_m = -1e9
+            return True
+
+    def _record_sample(
+        self, power_w: float, cadence_rpm: float, heart_rate: int,
+        speed_kmh: float, grade_pct: float,
+    ) -> None:
+        if self.samples and self.traveled_m - self._last_sample_m < 3.0 and not self.waiting:
+            # Keep the latest telemetry on the existing sample instead of
+            # spamming a new trkpt every 0.5 s frame.
+            last = self.samples[-1]
+            last.power_w = power_w
+            last.cadence_rpm = cadence_rpm
+            last.heart_rate = heart_rate
+            last.speed_kmh = speed_kmh
+            last.grade_pct = grade_pct
+            return
+        p = self.position(with_grade=False)
+        way = self.network.ways.get(self.way_id)
+        self.samples.append(FreeRoamSample(
+            lat=p.lat, lon=p.lon, ele=p.ele,
+            timestamp=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            power_w=power_w, cadence_rpm=cadence_rpm, heart_rate=heart_rate,
+            speed_kmh=speed_kmh, grade_pct=grade_pct,
+            way_id=self.way_id, node_id=None,
+            highway=way.highway if way else "", name=way.name if way else "",
+        ))
+        self._last_sample_m = self.traveled_m
+
+    def to_gpx(self, name: str = "Free-Roam ride") -> str:
+        """Export the ride as GPX 1.1 with power/cadence/HR and OSM map data."""
+        with self._lock:
+            now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            fmt = lambda v: f"{v:.7f}"
+            xml = [
+                '<?xml version="1.0" encoding="UTF-8"?>',
+                '<gpx version="1.1" creator="DAUM 8008 TRS Free-Roam" '
+                'xmlns="http://www.topografix.com/GPX/1/1">',
+                '  <metadata>',
+                f'    <name>{saxutils.escape(name)}</name>',
+                f'    <time>{now}</time>',
+                f'    <desc>Distance {self.traveled_m/1000:.2f} km; '
+                'includes power, cadence, heart rate and OSM map data.</desc>',
+                '    <extensions><daum:osm_map xmlns:daum="https://daum-ergometer.local/ns/1">',
+            ]
+            # Embed the OSM graph used (as CDATA JSON) so the GPX is self-contained.
+            payload = json.dumps(self.network.to_dict(), separators=(",", ":"), ensure_ascii=False)
+            payload = payload.replace("]]>", "]]]]><![CDATA[>")
+            xml.append(f'      <![CDATA[{payload}]]>')
+            xml.extend([
+                '    </daum:osm_map></extensions>',
+                '  </metadata>',
+                '  <trk>',
+                f'    <name>{saxutils.escape(name)}</name>',
+                '    <trkseg>',
+            ])
+            for sample in self.samples:
+                xml.append(
+                    f'      <trkpt lat="{fmt(sample.lat)}" lon="{fmt(sample.lon)}">'
+                    f'<ele>{sample.ele:.2f}</ele>'
+                    f'<time>{saxutils.escape(sample.timestamp)}</time>'
+                    '<extensions>'
+                    f'<power>{sample.power_w:.1f}</power>'
+                    f'<cadence>{sample.cadence_rpm:.1f}</cadence>'
+                    f'<hr>{sample.heart_rate}</hr>'
+                    f'<speed>{sample.speed_kmh:.1f}</speed>'
+                    f'<grade>{sample.grade_pct:.2f}</grade>'
+                    f'<osm_way_id>{sample.way_id}</osm_way_id>'
+                    f'<highway>{saxutils.escape(sample.highway)}</highway>'
+                    f'<name>{saxutils.escape(sample.name)}</name>'
+                    '</extensions></trkpt>'
+                )
+            xml.extend(['    </trkseg>', '  </trk>', '</gpx>'])
+            return "\n".join(xml) + "\n"
+
+
+class FreeRoamRouteAdapter:
+    """GpxRoute-like adapter so VirtualRiderWorker can ride a FreeRoamRide.
+
+    The ride object is advanced by the GUI on each received frame; the worker
+    only queries read-only grade/position information from it.
+    """
+
+    total_distance_m = 0.0  # unbounded: free-roam has no finish line
+
+    def __init__(self, ride: FreeRoamRide) -> None:
+        self.ride = ride
+
+    def grade_at_distance(self, distance_m: float, window_m: float = DEFAULT_GRADE_WINDOW_M) -> float:
+        return self.ride.grade_pct(window_m)
+
+    def point_at_distance(self, distance_m: float):
+        return self.ride.position(window_m=DEFAULT_GRADE_WINDOW_M)
