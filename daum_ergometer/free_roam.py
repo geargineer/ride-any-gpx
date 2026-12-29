@@ -494,6 +494,27 @@ class OsmNetwork:
     def way_coords(self, way: OsmWay) -> List[Tuple[float, float]]:
         return [(self.nodes[n].lat, self.nodes[n].lon) for n in way.nodes if n in self.nodes]
 
+    def way_leg_points(
+        self, way_id: int, node_id: int, direction: int
+    ) -> List[Tuple[float, float]]:
+        """Coordinates from ``node_id`` along a way in ``direction`` to its end."""
+        way = self.ways.get(way_id)
+        if way is None:
+            return []
+        try:
+            idx = way.nodes.index(node_id)
+        except ValueError:
+            return []
+        step = 1 if direction >= 0 else -1
+        out: List[Tuple[float, float]] = []
+        i = idx
+        while 0 <= i < len(way.nodes):
+            node = self.nodes.get(way.nodes[i])
+            if node is not None:
+                out.append((node.lat, node.lon))
+            i += step
+        return out
+
     def way_length_m(self, way_id: int) -> float:
         s = self._way_s.get(way_id)
         return s[-1] if s else 0.0

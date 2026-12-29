@@ -117,6 +117,19 @@ GEAR_BUTTON_PADDING = (8, 24)
 
 MAPILLARY_REFRESH_CHOICES = ("0.05", "0.1", "0.2", "0.5", "1", "2", "3", "5", "10")
 WEBCAM_NEAREST_CHECK_S = 120  # re-check for a nearer public webcam every 2 minutes
+# Distinct colours for junction numbers 0..9 and the matching way legs
+CROSSING_COLORS = (
+    "#ff5f5f",  # 0 red (turn around)
+    "#ffc857",  # 1 amber
+    "#3ddc84",  # 2 green
+    "#4aa8ff",  # 3 blue
+    "#c084fc",  # 4 purple
+    "#ff7ab6",  # 5 pink
+    "#5ee0d6",  # 6 cyan
+    "#f97316",  # 7 orange
+    "#a3e635",  # 8 lime
+    "#e879f9",  # 9 magenta
+)
 # Free-Roam OSM coverage / prefetch along the loaded GPX route
 FR_AREA_COVER_RADIUS_M = 700.0
 FR_PREFETCH_AHEAD_M = 3500.0
@@ -426,6 +439,7 @@ class DaumApp(tk.Tk):
         self._fr_last_prefetch_check = 0.0
         self._fr_prefetch_failures = 0
         self._fr_gpx_map_mode = True
+        self._fr_choice_toast: Optional[dict] = None
         self._fr_start_distance_km = 0.0
         self._fr_recorder_started = False
         self._fr_virtual_started = False
@@ -2404,6 +2418,57 @@ class DaumApp(tk.Tk):
         self._start_tile_download(view_bounds, zoom, cache_dir, needed=len(needed), auto=False)
 
     # ------------------------------------------------- free-roam map drawing
+    @staticmethod
+    def _crossing_color(number: int) -> str:
+        return CROSSING_COLORS[int(number) % len(CROSSING_COLORS)]
+
+    @staticmethod
+    def _crossing_text_color(fill: str) -> str:
+        """Dark text on bright badge colours, white text on darker ones."""
+        try:
+            value = fill.lstrip("#")
+            if len(value) == 3:
+                value = "".join(ch * 2 for ch in value)
+            r, g, b = int(value[0:2], 16), int(value[2:4], 16), int(value[4:6], 16)
+            luminance = 0.299 * r + 0.587 * g + 0.114 * b
+            return "#111827" if luminance > 150 else "#ffffff"
+        except Exception:
+            return "#ffffff"
+
+    def _draw_free_roam_selection_toast(self, canvas, w: int, h: int) -> None:
+        """Show the rider's last junction selection for 2 s at the map top."""
+        toast = getattr(self, "_fr_choice_toast", None)
+        if not toast:
+            return
+        if not self.free_roam_running:
+            self._fr_choice_toast = None
+            return
+        if time.monotonic() >= float(toast.get("until", 0.0)):
+            self._fr_choice_toast = None
+            return
+        text = str(toast.get("text", ""))
+        if not text:
+            return
+        font = getattr(self, "_fr_toast_font", None)
+        if font is None:
+            font = tkfont.Font(family="DejaVu Sans", size=26, weight="bold")
+            self._fr_toast_font = font
+        size = self._choose_font_size(font, [text], max(120, w - 32), 30, 14)
+        font.configure(size=size)
+        shown = self._elide_to_width(font, text, max(60, w - 32))
+        tw = font.measure(shown) + 32
+        th = font.metrics("linespace") + 18
+        x1 = max(4, int(w / 2 - tw / 2))
+        x2 = min(w - 4, int(w / 2 + tw / 2))
+        y1 = 8
+        y2 = y1 + th
+        canvas.create_rectangle(
+            x1, y1, x2, y2, fill="#0b1220", outline="#ffc857", width=2, tags="fr_live",
+        )
+        canvas.create_text(
+            w / 2, (y1 + y2) / 2, text=shown, fill="#ffffff", font=font, tags="fr_live",
+        )
+
     def _fr_gpx_overlay_visible(self) -> bool:
         route = getattr(self, "gpx_route", None)
         return bool(
@@ -2582,28 +2647,52 @@ class DaumApp(tk.Tk):
                 node = net.nodes.get(crossing.node_id)
                 if node is not None:
                     nx, ny = to_canvas(node.lat, node.lon)
+                    choice = crossing.choice
+                    default = crossing.default_number
+                    # Colour each alternative way leg with the same colour as
+                    # its number badge (0 = red U-turn leg back along the
+                    # current way; 1..N = outgoing ways).
+                    legs = [(0, net.way_leg_points(ride.way_id, crossing.node_id,
+                                                  -ride.direction))]
+                    legs += [(o.number, net.way_leg_points(o.way_id, crossing.node_id,
+                                                           o.direction))
+                             for o in crossing.options]
+                    for number, leg in legs:
+                        if len(leg) < 2:
+                            continue
+                        lcoords: list[float] = []
+                        for lat, lon in leg:
+                            x, y = to_canvas(lat, lon)
+                            lcoords.extend((x, y))
+                        leg_color = self._crossing_color(number)
+                        canvas.create_line(*lcoords, fill="#0b1220", width=9,
+                                           smooth=False, tags="fr_live")
+                        canvas.create_line(*lcoords, fill=leg_color, width=5,
+                                           smooth=False, tags="fr_live")
                     canvas.create_oval(nx - 6, ny - 6, nx + 6, ny + 6,
                                        fill=YELLOW, outline="#111827", width=2,
                                        tags="fr_live")
-                    choice = crossing.choice
-                    default = crossing.default_number
-                    badges = [("0", (crossing.current_heading_deg + 180.0) % 360.0, RED, 0)]
-                    badges += [(str(o.number), o.heading_deg, "#111827", o.number)
+                    badges = [("0", (crossing.current_heading_deg + 180.0) % 360.0, 0)]
+                    badges += [(str(o.number), o.heading_deg, o.number)
                                for o in crossing.options]
-                    for label, brng, fill, number in badges:
+                    for label, brng, number in badges:
                         rad = math.radians(brng)
                         bx = nx + math.sin(rad) * 38.0
                         by = ny - math.cos(rad) * 38.0
                         chosen = (number == choice)
+                        badge_color = self._crossing_color(number)
+                        rr = 15 if chosen else 12
                         canvas.create_oval(
-                            bx - 12, by - 12, bx + 12, by + 12,
-                            fill="#15803d" if chosen else fill,
+                            bx - rr, by - rr, bx + rr, by + rr,
+                            fill=badge_color,
                             outline=YELLOW if chosen else "white",
                             width=3 if chosen else 2, tags="fr_live",
                         )
-                        canvas.create_text(bx, by, text=label, fill="white",
-                                           font=("DejaVu Sans", 10, "bold"),
-                                           tags="fr_live")
+                        canvas.create_text(
+                            bx, by, text=label,
+                            fill=self._crossing_text_color(badge_color),
+                            font=("DejaVu Sans", 11, "bold"), tags="fr_live",
+                        )
                     lines = [f"Next junction: auto {default}, selected {choice}"]
                     lines.append("0: Turn around" + ("  [selected]" if choice == 0 else ""))
                     for o in crossing.options:
@@ -2665,6 +2754,9 @@ class DaumApp(tk.Tk):
                     self.after_idle(self._draw_free_roam_map)
                 except Exception:
                     pass
+        # Big 2-second confirmation of the rider's number/way selection at the
+        # upper border of the OSM map.
+        self._draw_free_roam_selection_toast(canvas, w, h)
 
     def _on_fr_map_press(self, event) -> None:
         self._gpx_map_drag_last = (int(event.x), int(event.y))
@@ -3265,15 +3357,27 @@ class DaumApp(tk.Tk):
             return False
         crossing = ride.crossing
         if number == 0:
+            label = "Turn around"
             desc = "Turn around"
         else:
             opt = crossing.options[number - 1] if number - 1 < len(crossing.options) else None
-            desc = f"Way {number} ({opt.label if opt and opt.label else 'way'})"
+            label = opt.label if opt and opt.label else "way"
+            desc = f"Way {number} ({label})"
         self.free_roam_status_var.set(f"Free-Roam: next junction -> {desc}")
         self._log(f"Free-Roam junction choice set: {desc} (may be changed before junction).", "ok")
+        # Show the rider's selection for 2 seconds in a big font at the top of
+        # the OSM map.
+        self._fr_choice_toast = {
+            "text": f"Selected {number}: {label}",
+            "until": time.monotonic() + 2.0,
+        }
         self._update_free_roam_crossing_ui()
         self._refresh_free_roam_info()
         self._draw_free_roam_map()
+        try:
+            self.after(2050, self._draw_free_roam_map)
+        except Exception:
+            pass
         return True
 
     def _update_free_roam_crossing_ui(self) -> None:

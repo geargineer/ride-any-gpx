@@ -437,7 +437,11 @@ before a ride starts, the live rider position while riding).
    points. Right-clicking the Free-Roam OSM map offers *set starting point*
    anywhere along the loaded GPX route (the click snaps to the route and the
    required OSM ways around it are loaded automatically) and *load OSM area
-   here* for a manual area.
+   here* for a manual area. Near a junction each possible way (including the
+   turn-around leg `0`) is numbered with its own colour, and the alternative
+   way itself is highlighted in the same colour as its number. Entering a
+   number (keyboard or button) also shows the selection for 2 seconds in a big
+   font at the upper border of the OSM map.
 3. In **User data** -> **free-roam** choose the allowed OSM highway types
    (`motorway`, `trunk`, `primary`, `secondary`, `tertiary`, `unclassified`,
    `service`, `cycleway`), the Free-Roam way highlight color (**Choose

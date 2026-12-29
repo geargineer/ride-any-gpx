@@ -138,6 +138,17 @@ class OsmNetworkTests(_IoMixin, unittest.TestCase):
         crossing = net.crossing_options(2, 90.0)
         self.assertEqual(crossing.options, [])
 
+    def test_way_leg_points_follow_direction_to_way_end(self) -> None:
+        net = self.make_network()
+        north_south = net.way_leg_points(20, 2, 1)
+        self.assertEqual(len(north_south), 2)
+        self.assertAlmostEqual(north_south[0][0], 47.0)
+        self.assertAlmostEqual(north_south[1][0], 46.999)
+        backwards = net.way_leg_points(20, 2, -1)
+        self.assertEqual(len(backwards), 2)
+        self.assertAlmostEqual(backwards[1][0], 47.001)
+        self.assertEqual(net.way_leg_points(20, 999, 1), [])
+
     def test_grade_profile_follows_connected_ways(self) -> None:
         net = self.make_network()
         pts, cur_d = net.grade_profile_points(10, 50.0, 1, 290.0)
