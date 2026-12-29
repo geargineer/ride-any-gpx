@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from daum_ergometer.free_roam import (
     DEFAULT_ALLOWED_HIGHWAYS,
+    DEFAULT_GPX_ROUTE_COLOR,
     DEFAULT_ROUTE_COLOR,
     HIGHWAY_TYPES,
     FreeRoamRide,
@@ -22,7 +23,10 @@ from daum_ergometer.free_roam import (
     enrich_node_elevations,
     fetch_osm_area,
     parse_overpass,
+    route_point_metrics,
+    route_tolerance_m,
 )
+from daum_ergometer.gpx import GpxPoint
 from daum_ergometer.settings import DEFAULTS, load_settings
 
 
@@ -310,9 +314,66 @@ class CrossingVisibilityTests(unittest.TestCase):
         self.assertEqual(ride.crossing.node_id, 2)
 
 
+class GpxOverlayTests(unittest.TestCase):
+    def make_route(self) -> list[GpxPoint]:
+        # straight east-west GPX track with two segments
+        return [
+            GpxPoint(lat=47.0, lon=8.000, ele=100.0, distance_m=0.0),
+            GpxPoint(lat=47.0, lon=8.001, ele=100.0, distance_m=76.0),
+            GpxPoint(lat=47.0, lon=8.002, ele=100.0, distance_m=152.0),
+        ]
+
+    def test_point_on_and_off_route(self) -> None:
+        pts = self.make_route()
+        dist, along = route_point_metrics(47.0, 8.0005, pts)
+        self.assertAlmostEqual(dist, 0.0, delta=1.0)
+        self.assertAlmostEqual(along, 38.0, delta=2.0)
+        # ~111 m north of the track at the second point
+        dist_off, _along = route_point_metrics(47.001, 8.001, pts)
+        self.assertGreater(dist_off, 100.0)
+        self.assertLess(dist_off, 120.0)
+
+    def test_tolerance_allows_small_osm_offset(self) -> None:
+        self.assertEqual(route_tolerance_m(0.0), 30.0)
+        self.assertEqual(route_tolerance_m(20.0), 35.0)
+        # A point around 25 m off a track with a 15 m baseline stays "on route",
+        # while a 65 m deviation is clearly "left".
+        self.assertLess(25.0, route_tolerance_m(15.0))
+        self.assertGreater(65.0, route_tolerance_m(15.0))
+
+
+class NetworkMergeTests(unittest.TestCase):
+    def test_add_data_merges_nodes_and_ways(self) -> None:
+        nodes1 = {
+            1: OsmNode(1, 47.0, 8.0, ele=100.0),
+            2: OsmNode(2, 47.0, 8.001, ele=100.0),
+        }
+        ways1 = {10: OsmWay(10, "cycleway", [1, 2])}
+        net = OsmNetwork(nodes1, ways1, ["cycleway"])
+        self.assertEqual(len(net.allowed_way_list()), 1)
+        nodes2 = {
+            2: OsmNode(2, 47.0, 8.001, ele=None),
+            3: OsmNode(3, 47.0, 8.002, ele=105.0),
+        }
+        ways2 = {
+            10: OsmWay(10, "cycleway", [1, 2]),  # duplicate ignored
+            20: OsmWay(20, "cycleway", [2, 3], name="New"),
+        }
+        added = net.add_data(nodes2, ways2)
+        self.assertEqual(added, 1)
+        self.assertEqual(len(net.allowed_way_list()), 2)
+        self.assertIn(3, net.nodes)
+        # Existing node elevation is preserved when the new copy has none.
+        self.assertEqual(net.nodes[2].ele, 100.0)
+        self.assertEqual(len(net._node_ways[2]), 2)
+
+
 class FreeRoamSettingsTests(unittest.TestCase):
     def test_defaults(self) -> None:
         self.assertEqual(DEFAULTS["route_color"], DEFAULT_ROUTE_COLOR)
+        self.assertEqual(DEFAULTS["gpx_route_color"], DEFAULT_GPX_ROUTE_COLOR)
+        self.assertNotEqual(DEFAULT_GPX_ROUTE_COLOR.lower(),
+                            DEFAULT_ROUTE_COLOR.lower())
         self.assertEqual(set(DEFAULTS["free_roam"]["allowed_highways"]),
                          set(DEFAULT_ALLOWED_HIGHWAYS))
         self.assertEqual(set(HIGHWAY_TYPES), {
@@ -327,12 +388,20 @@ class FreeRoamSettingsTests(unittest.TestCase):
             with open(path, "w", encoding="utf-8") as fh:
                 json.dump({
                     "route_color": "not-a-color",
+                    "gpx_route_color": "#12345",
                     "free_roam": {"allowed_highways": ["cycleway", "bogus"]},
                 }, fh)
             with patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}):
                 settings = load_settings()
             self.assertEqual(settings["route_color"], DEFAULT_ROUTE_COLOR)
+            self.assertEqual(settings["gpx_route_color"], DEFAULT_GPX_ROUTE_COLOR)
             self.assertEqual(settings["free_roam"]["allowed_highways"], ["cycleway"])
+            # A valid custom GPX route color is preserved.
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"gpx_route_color": "#ff8800"}, fh)
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}):
+                settings = load_settings()
+            self.assertEqual(settings["gpx_route_color"], "#ff8800")
 
 
 if __name__ == "__main__":

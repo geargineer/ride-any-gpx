@@ -33,7 +33,8 @@ HIGHWAY_TYPES: Tuple[str, ...] = (
 DEFAULT_ALLOWED_HIGHWAYS: Tuple[str, ...] = (
     "primary", "secondary", "tertiary", "unclassified", "service", "cycleway",
 )
-DEFAULT_ROUTE_COLOR = "#8fd3ff"  # light blue, as previously used for GPX routes
+DEFAULT_ROUTE_COLOR = "#8fd3ff"  # light blue: highlighted Free-Roam OSM ways
+DEFAULT_GPX_ROUTE_COLOR = "#2f6fb5"  # darker blue: GPX route line (GPX + Free-Roam tabs)
 
 OVERPASS_URLS: Tuple[str, ...] = (
     "https://overpass-api.de/api/interpreter",
@@ -48,6 +49,50 @@ APPROACH_M = 40.0  # show numbered options when this close to a junction
 def default_osm_cache_dir() -> str:
     base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
     return os.path.join(base, "daum_ergometer", "osm_ways")
+
+
+def route_point_metrics(lat: float, lon: float, points: Sequence[GpxPoint]) -> Tuple[float, float]:
+    """Return (distance_m to polyline, distance_along_route_m of the projection).
+
+    Used to keep the GPX reference line visible only while the rider is still
+    on/near the loaded GPX route, and to hide it as soon as they leave it.
+    """
+    if not points:
+        return float("inf"), 0.0
+    m_per_lat = 111320.0
+    m_per_lon = 111320.0 * max(0.2, math.cos(math.radians(lat)))
+    best_d2 = float("inf")
+    best_along = float(getattr(points[0], "distance_m", 0.0))
+    prev = None
+    for p in points:
+        if prev is None:
+            dx = (p.lon - lon) * m_per_lon
+            dy = (p.lat - lat) * m_per_lat
+            best_d2 = dx * dx + dy * dy
+            prev = p
+            continue
+        ax = (prev.lon - lon) * m_per_lon
+        ay = (prev.lat - lat) * m_per_lat
+        bx = (p.lon - lon) * m_per_lon
+        by = (p.lat - lat) * m_per_lat
+        dx = bx - ax
+        dy = by - ay
+        den = dx * dx + dy * dy
+        t = 0.0 if den <= 1e-9 else max(0.0, min(1.0, -(ax * dx + ay * dy) / den))
+        qx = ax + dx * t
+        qy = ay + dy * t
+        d2 = qx * qx + qy * qy
+        if d2 < best_d2:
+            best_d2 = d2
+            seg_len = haversine_m(prev.lat, prev.lon, p.lat, p.lon)
+            best_along = float(getattr(prev, "distance_m", 0.0)) + t * seg_len
+        prev = p
+    return math.sqrt(max(0.0, best_d2)), best_along
+
+
+def route_tolerance_m(baseline_dist_m: float) -> float:
+    """How far from the GPX track the rider may stray before it is left."""
+    return max(30.0, float(baseline_dist_m) + 15.0)
 
 
 def _bearing(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -369,6 +414,35 @@ class OsmNetwork:
     def set_allowed_highways(self, values: Iterable[str]) -> None:
         self.allowed_highways = _normalize_highways(values)
         self._rebuild()
+
+    def add_data(
+        self,
+        nodes: Dict[int, OsmNode],
+        ways: Dict[int, OsmWay],
+        elevation_source: str = "",
+    ) -> int:
+        """Merge another OSM fetch into this graph (used while riding).
+
+        Existing ways/nodes are kept; new nodes and ways are added and the
+        adjacency/length indexes are rebuilt so new side ways become available
+        at crossings without restarting the ride.  Returns the number of new
+        ways added.
+        """
+        for nid, node in nodes.items():
+            existing = self.nodes.get(nid)
+            if existing is None:
+                self.nodes[nid] = node
+            elif existing.ele is None and node.ele is not None:
+                existing.ele = node.ele
+        added = 0
+        for wid, way in ways.items():
+            if wid not in self.ways:
+                self.ways[wid] = way
+                added += 1
+        if elevation_source and not self.elevation_source:
+            self.elevation_source = elevation_source
+        self._rebuild()
+        return added
 
     def allowed_way_list(self) -> List[OsmWay]:
         return [w for w in self.ways.values()

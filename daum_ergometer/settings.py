@@ -8,7 +8,12 @@ from typing import Any, Dict
 
 import re
 
-from .free_roam import DEFAULT_ALLOWED_HIGHWAYS, DEFAULT_ROUTE_COLOR, HIGHWAY_TYPES
+from .free_roam import (
+    DEFAULT_ALLOWED_HIGHWAYS,
+    DEFAULT_GPX_ROUTE_COLOR,
+    DEFAULT_ROUTE_COLOR,
+    HIGHWAY_TYPES,
+)
 from .resistance import (
     DEFAULT_FORMULA,
     DEFAULT_GRADE_WINDOW_M,
@@ -31,6 +36,7 @@ DEFAULTS: Dict[str, Any] = {
     "last_gpx_dir": "",
     "last_gpx_file": "",
     "route_color": DEFAULT_ROUTE_COLOR,
+    "gpx_route_color": DEFAULT_GPX_ROUTE_COLOR,
     "free_roam": {
         "allowed_highways": list(DEFAULT_ALLOWED_HIGHWAYS),
     },
@@ -101,9 +107,13 @@ def load_settings() -> Dict[str, Any]:
     except Exception:
         data = {}
     settings = _deep_merge(DEFAULTS, data)
+    color_re = r"#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{9}|[0-9a-fA-F]{12})"
     color = str(settings.get("route_color") or "")
-    if not re.fullmatch(r"#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{9}|[0-9a-fA-F]{12})", color):
+    if not re.fullmatch(color_re, color):
         settings["route_color"] = DEFAULT_ROUTE_COLOR
+    gpx_color = str(settings.get("gpx_route_color") or "")
+    if not re.fullmatch(color_re, gpx_color):
+        settings["gpx_route_color"] = DEFAULT_GPX_ROUTE_COLOR
     fr = settings.get("free_roam")
     if not isinstance(fr, dict):
         fr = {}

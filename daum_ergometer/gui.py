@@ -38,6 +38,7 @@ from .workouts import Workout, WorkoutStep, builtin_workouts
 from .gpx import GpxPoint, GpxRoute, enrich_route_elevation, haversine_m, load_gpx
 from .free_roam import (
     DEFAULT_ALLOWED_HIGHWAYS,
+    DEFAULT_GPX_ROUTE_COLOR,
     DEFAULT_ROUTE_COLOR,
     HIGHWAY_TYPES,
     FreeRoamRide,
@@ -46,6 +47,8 @@ from .free_roam import (
     default_osm_cache_dir,
     enrich_node_elevations,
     fetch_osm_area,
+    route_point_metrics,
+    route_tolerance_m,
 )
 from .osm_map import (
     TILE_SIZE,
@@ -113,6 +116,11 @@ GEAR_BUTTON_PADDING = (8, 24)
 
 MAPILLARY_REFRESH_CHOICES = ("0.05", "0.1", "0.2", "0.5", "1", "2", "3", "5", "10")
 WEBCAM_NEAREST_CHECK_S = 120  # re-check for a nearer public webcam every 2 minutes
+# Free-Roam OSM coverage / prefetch along the loaded GPX route
+FR_AREA_COVER_RADIUS_M = 700.0
+FR_PREFETCH_AHEAD_M = 3500.0
+FR_PREFETCH_SPACING_M = 1000.0
+FR_PREFETCH_POLL_S = 3.0
 
 
 def latest_source_update() -> datetime:
@@ -392,6 +400,9 @@ class DaumApp(tk.Tk):
         self.route_color_var = tk.StringVar(
             value=str(settings.get("route_color") or DEFAULT_ROUTE_COLOR)
         )
+        self.gpx_route_color_var = tk.StringVar(
+            value=str(settings.get("gpx_route_color") or DEFAULT_GPX_ROUTE_COLOR)
+        )
         fr_cfg = (settings.get("free_roam") or {}) if isinstance(settings, dict) else {}
         fr_allowed = set(fr_cfg.get("allowed_highways") or DEFAULT_ALLOWED_HIGHWAYS)
         self.free_roam_highway_vars: dict[str, tk.BooleanVar] = {
@@ -405,6 +416,15 @@ class DaumApp(tk.Tk):
         self._fr_context_menu_xy: Optional[tuple[int, int]] = None
         self._fr_start_point: Optional[tuple[float, float]] = None
         self._fr_coords_auto_from_gpx = False
+        self._fr_take_next_gpx_start = False
+        self._fr_view_auto_gpx = True
+        self._fr_gpx_route_left = False
+        self._fr_gpx_dist_baseline = 0.0
+        self._fr_loaded_centers: list[tuple[float, float]] = []
+        self._fr_pending_request: Optional[dict] = None
+        self._fr_last_prefetch_check = 0.0
+        self._fr_prefetch_failures = 0
+        self._fr_gpx_map_mode = True
         self._fr_start_distance_km = 0.0
         self._fr_recorder_started = False
         self._fr_virtual_started = False
@@ -1424,67 +1444,69 @@ class DaumApp(tk.Tk):
         self.free_roam_tab = tab
         self.notebook.add(tab, text="Free-Roam")
         tab.columnconfigure(0, weight=1)
-        tab.columnconfigure(1, weight=0)
         tab.rowconfigure(1, weight=1)
 
+        # Head identical to the GPX route tab (minus the Split view checkbox,
+        # because Free-Roam is always split view).
         top = tk.Frame(tab, bg=BG)
-        top.grid(row=0, column=0, columnspan=2, sticky="ew", padx=12, pady=(12, 6))
-        top.columnconfigure(3, weight=1)
-        tk.Label(top, text="Start lat", bg=BG, fg=MUTED).grid(row=0, column=0, sticky="w")
-        self.fr_lat_entry = ttk.Entry(top, textvariable=self.free_roam_lat_var, width=11)
-        self.fr_lat_entry.grid(row=0, column=1, padx=(4, 8))
-        self.fr_lat_entry.bind("<KeyRelease>", self._on_free_roam_coord_entry_edited)
-        tk.Label(top, text="lon", bg=BG, fg=MUTED).grid(row=0, column=2, sticky="w")
-        self.fr_lon_entry = ttk.Entry(top, textvariable=self.free_roam_lon_var, width=11)
-        self.fr_lon_entry.grid(row=0, column=3, padx=(4, 8), sticky="w")
-        self.fr_lon_entry.bind("<KeyRelease>", self._on_free_roam_coord_entry_edited)
-        ttk.Button(top, text="Load OSM area", style="Accent.TButton",
-                   command=self._load_free_roam_area_from_ui).grid(row=0, column=4, padx=(0, 6))
-        ttk.Button(top, text="Reload OSM", command=self._reload_free_roam_area).grid(
-            row=0, column=5, padx=(0, 6)
+        top.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 6))
+        top.columnconfigure(1, weight=1)
+        tk.Label(top, text="GPX file", bg=BG, fg=MUTED).grid(row=0, column=0, sticky="w")
+        ttk.Entry(top, textvariable=self.gpx_file_var, state="readonly").grid(
+            row=0, column=1, sticky="ew", padx=(8, 8)
         )
-        ttk.Button(top, text="Center map", command=self._center_free_roam_map).grid(
-            row=0, column=6, padx=(0, 6)
-        )
-        ttk.Button(top, text="Use GPX start",
-                   command=self._use_gpx_start_for_free_roam).grid(row=0, column=7, padx=(0, 6))
-        self.fr_color_button = tk.Button(
-            top, text="  ", bg=self.route_color_var.get(), activebackground=self.route_color_var.get(),
-            relief="groove", bd=1, width=3, command=self._on_choose_route_color,
-        )
-        self.fr_color_button.grid(row=0, column=8, padx=(0, 4))
-        tk.Label(top, text="Route color", bg=BG, fg=MUTED).grid(row=0, column=9, sticky="w")
-
+        ttk.Button(
+            top, text="Load GPX...",
+            command=lambda: self._load_gpx_file(from_free_roam=True),
+        ).grid(row=0, column=2, padx=(0, 6))
+        ttk.Button(top, text="Clear", command=self._clear_gpx).grid(row=0, column=3)
         opts = tk.Frame(top, bg=BG)
-        opts.grid(row=1, column=0, columnspan=10, sticky="w", pady=(6, 0))
-        tk.Label(opts, text="OSM (Hz)", bg=BG, fg=MUTED).pack(side="left", padx=(0, 4))
-        refresh_combo = ttk.Combobox(
+        opts.grid(row=1, column=0, columnspan=4, sticky="w", padx=(8, 0), pady=(4, 0))
+        tk.Checkbutton(
+            opts,
+            text="Auto-load last GPX on startup",
+            variable=self.gpx_auto_load_var,
+            command=self._save_gpx_autoload_setting,
+            bg=BG, fg=FG, selectcolor=PANEL, activebackground=BG, activeforeground=FG,
+        ).pack(side="left")
+        tk.Checkbutton(
+            opts,
+            text="Center map",
+            variable=self.gpx_center_map_var,
+            command=self._on_center_map_toggled,
+            bg=BG, fg=FG, selectcolor=PANEL, activebackground=BG, activeforeground=FG,
+        ).pack(side="left", padx=(16, 0))
+        tk.Label(opts, text="OSM (Hz)", bg=BG, fg=MUTED).pack(
+            side="left", padx=(16, 4)
+        )
+        self.fr_map_refresh_combo = ttk.Combobox(
             opts, textvariable=self.gpx_map_refresh_var,
             values=[str(i) for i in range(1, 11)], state="readonly", width=3,
         )
-        refresh_combo.pack(side="left")
-        refresh_combo.bind("<<ComboboxSelected>>", self._on_map_refresh_changed)
-        tk.Label(opts, text="Mapillary (Hz)", bg=BG, fg=MUTED).pack(side="left", padx=(16, 4))
-        mly_combo = ttk.Combobox(
+        self.fr_map_refresh_combo.pack(side="left")
+        self.fr_map_refresh_combo.bind("<<ComboboxSelected>>", self._on_map_refresh_changed)
+        tk.Label(opts, text="Mapillary (Hz)", bg=BG, fg=MUTED).pack(
+            side="left", padx=(16, 4)
+        )
+        self.fr_mapillary_refresh_combo = ttk.Combobox(
             opts, textvariable=self.gpx_mapillary_refresh_var,
             values=list(MAPILLARY_REFRESH_CHOICES), state="readonly", width=5,
         )
-        mly_combo.pack(side="left")
-        mly_combo.bind("<<ComboboxSelected>>", self._on_mapillary_refresh_changed)
+        self.fr_mapillary_refresh_combo.pack(side="left")
+        self.fr_mapillary_refresh_combo.bind(
+            "<<ComboboxSelected>>", self._on_mapillary_refresh_changed
+        )
         tk.Label(opts, text="Auto tiles (s, 0=off)", bg=BG, fg=MUTED).pack(
             side="left", padx=(16, 4)
         )
-        auto_spin = ttk.Spinbox(
+        self.fr_auto_tile_spin = ttk.Spinbox(
             opts, from_=0, to=600, increment=5, width=4,
             textvariable=self.gpx_auto_tile_download_var,
+            command=self._on_auto_tile_download_changed,
         )
-        auto_spin.pack(side="left")
-        auto_spin.bind("<FocusOut>", self._on_auto_tile_download_changed)
-        auto_spin.bind("<Return>", self._on_auto_tile_download_changed)
-        tk.Label(
-            opts, text="Allowed highways & color: User data -> free-roam",
-            bg=BG, fg=MUTED, font=("DejaVu Sans", 8),
-        ).pack(side="left", padx=(16, 0))
+        self.fr_auto_tile_spin.pack(side="left")
+        self.fr_auto_tile_spin.bind("<FocusOut>", self._on_auto_tile_download_changed)
+        self.fr_auto_tile_spin.bind("<Return>", self._on_auto_tile_download_changed)
 
         body = tk.Frame(tab, bg=BG)
         body.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 12))
@@ -1511,7 +1533,7 @@ class DaumApp(tk.Tk):
         right.columnconfigure(0, weight=1)
         right.rowconfigure(0, weight=1)
 
-        # OSM pane
+        # OSM pane (same bar layout as the GPX Split view OSM pane)
         map_bar = tk.Frame(map_col, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
         map_bar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         map_bar.columnconfigure(7, weight=1)
@@ -1520,7 +1542,7 @@ class DaumApp(tk.Tk):
         tk.Label(map_bar, text="Zoom", bg=PANEL, fg=MUTED).grid(row=0, column=1, sticky="w")
         self.fr_zoom_combo = ttk.Combobox(
             map_bar, width=6, state="readonly",
-            values=["auto", "13", "14", "15", "16", "17"],
+            values=["auto", "10", "11", "12", "13", "14", "15", "16", "17"],
         )
         self.fr_zoom_combo.set("auto")
         self.fr_zoom_combo.grid(row=0, column=2, padx=(4, 10))
@@ -1529,8 +1551,11 @@ class DaumApp(tk.Tk):
                    command=lambda: self._draw_free_roam_map(force_full=True)).grid(
                        row=0, column=3, padx=(0, 6)
                    )
+        ttk.Button(map_bar, text="Open cache folder",
+                   command=self._open_map_cache_folder).grid(row=0, column=4, padx=(0, 6))
+        tk.Label(map_bar, text="Cache:", bg=PANEL, fg=MUTED).grid(row=0, column=5, sticky="w")
         tk.Label(map_bar, textvariable=self.gpx_map_cache_var, bg=PANEL, fg=MUTED,
-                 anchor="w").grid(row=0, column=4, columnspan=4, sticky="ew", padx=(4, 8))
+                 anchor="w").grid(row=0, column=6, sticky="ew", padx=(4, 8))
 
         map_frame = tk.Frame(map_col, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
         map_frame.grid(row=1, column=0, sticky="nsew")
@@ -1573,9 +1598,11 @@ class DaumApp(tk.Tk):
         tk.Label(mly_bar, text="Mapillary token", bg=PANEL, fg=MUTED).grid(
             row=0, column=0, sticky="w", padx=(8, 6), pady=8
         )
-        ttk.Entry(mly_bar, textvariable=self.mapillary_token_var, show="*").grid(
-            row=0, column=1, sticky="ew", padx=(0, 6), pady=8
+        self.fr_mapillary_token_entry = ttk.Entry(
+            mly_bar, textvariable=self.mapillary_token_var, show="*"
         )
+        self.fr_mapillary_token_entry.grid(row=0, column=1, sticky="ew", padx=(0, 6), pady=8)
+        self.fr_mapillary_token_entry.bind("<Return>", lambda _e: self._save_mapillary_settings())
         ttk.Button(mly_bar, text="Save", command=self._save_mapillary_settings).grid(
             row=0, column=2, padx=(0, 6)
         )
@@ -1659,13 +1686,13 @@ class DaumApp(tk.Tk):
         )
         stats.bind("<Configure>", self._schedule_free_roam_stats_configure)
 
-        # Right column: webcam, crossing choices, controls
-        column = tk.Frame(body, bg=BG, width=340)
+        # Right column: exact same structure as the GPX Split view right column
+        # (Nearest webcam, run-style controls, Virtual rider).
+        column = tk.Frame(body, bg=BG)
         column.grid(row=0, column=1, sticky="ns", padx=(10, 0))
-        column.grid_propagate(False)
 
         sec = self._section(column, "Nearest webcam")
-        image_box = tk.Frame(sec, bg="#10161d", width=320, height=210)
+        image_box = tk.Frame(sec, bg="#10161d", width=340, height=220)
         image_box.pack(fill="both", expand=True, padx=4, pady=(2, 4))
         image_box.pack_propagate(False)
         self.fr_webcam_image_label = tk.Label(
@@ -1681,23 +1708,28 @@ class DaumApp(tk.Tk):
             anchor="w", justify="left", wraplength=290, font=("DejaVu Sans", 8),
         ).pack(fill="x", pady=(0, 6))
 
-        sec = self._section(column, "Crossing")
-        tk.Label(
-            sec, textvariable=self.free_roam_crossing_var,
-            bg=PANEL, fg=FG, anchor="w", justify="left", wraplength=300,
-            font=("DejaVu Sans", 9, "bold"),
-        ).pack(fill="x", pady=(0, 6))
-        self.fr_crossing_buttons_frame = tk.Frame(sec, bg=PANEL)
-        self.fr_crossing_buttons_frame.pack(fill="x")
-        tk.Label(
-            sec,
-            text="Only the next junction directly ahead and visible on the map is "
-                 "numbered: press 1, 2, ... for the ways clockwise from your current "
-                 "way, or 0 to turn around. Off-screen junctions are ignored.",
-            bg=PANEL, fg=MUTED, wraplength=300, justify="left", font=("DejaVu Sans", 8),
-        ).pack(fill="x", pady=(8, 0))
-
         sec = self._section(column, "Free-Roam ride")
+        tk.Label(
+            sec, text="Start lat / lon (GPX start if empty)", bg=PANEL, fg=MUTED,
+        ).pack(anchor="w")
+        start_row = tk.Frame(sec, bg=PANEL)
+        start_row.pack(fill="x", pady=(2, 6))
+        self.fr_lat_entry = ttk.Entry(start_row, textvariable=self.free_roam_lat_var, width=10)
+        self.fr_lat_entry.pack(side="left", fill="x", expand=True)
+        self.fr_lat_entry.bind("<KeyRelease>", self._on_free_roam_coord_entry_edited)
+        self.fr_lon_entry = ttk.Entry(start_row, textvariable=self.free_roam_lon_var, width=10)
+        self.fr_lon_entry.pack(side="left", fill="x", expand=True, padx=(4, 6))
+        self.fr_lon_entry.bind("<KeyRelease>", self._on_free_roam_coord_entry_edited)
+        ttk.Button(start_row, text="Load OSM area",
+                   command=self._load_free_roam_area_from_ui).pack(side="left")
+        area_row = tk.Frame(sec, bg=PANEL)
+        area_row.pack(fill="x", pady=(0, 6))
+        ttk.Button(area_row, text="Reload OSM",
+                   command=self._reload_free_roam_area).pack(side="left")
+        ttk.Button(area_row, text="Use GPX start",
+                   command=self._use_gpx_start_for_free_roam).pack(side="left", padx=6)
+        ttk.Button(area_row, text="Save GPX...",
+                   command=self._save_free_roam_gpx_dialog).pack(side="left")
         btns = tk.Frame(sec, bg=PANEL)
         btns.pack(fill="x")
         ttk.Button(btns, text="Start ride", style="Accent.TButton",
@@ -1708,9 +1740,6 @@ class DaumApp(tk.Tk):
         self.fr_pause_button.pack(side="left", padx=6)
         ttk.Button(btns, text="Stop", style="Danger.TButton",
                    command=self._stop_free_roam_ride).pack(side="left")
-        ttk.Button(sec, text="Save GPX...", command=self._save_free_roam_gpx_dialog).pack(
-            anchor="w", pady=(6, 0)
-        )
         gear_row = tk.Frame(sec, bg=PANEL)
         gear_row.pack(fill="x", pady=(8, 0))
         ttk.Button(gear_row, text="Gear -", width=8, padding=GEAR_BUTTON_PADDING,
@@ -1723,27 +1752,56 @@ class DaumApp(tk.Tk):
         ttk.Button(gear_row, text="Gear +", width=8, padding=GEAR_BUTTON_PADDING,
                    command=lambda: self._shift_gear(1)).pack(side="left")
         tk.Label(
+            sec, textvariable=self.free_roam_crossing_var,
+            bg=PANEL, fg=FG, anchor="w", justify="left", wraplength=300,
+            font=("DejaVu Sans", 9, "bold"),
+        ).pack(fill="x", pady=(8, 0))
+        self.fr_crossing_buttons_frame = tk.Frame(sec, bg=PANEL)
+        self.fr_crossing_buttons_frame.pack(fill="x")
+        tk.Label(
+            sec,
+            text="Only the next junction directly ahead and visible on the map is "
+                 "numbered: press 1, 2, ... for the ways clockwise from your current "
+                 "way, or 0 to turn around. Off-screen junctions are ignored.",
+            bg=PANEL, fg=MUTED, wraplength=300, justify="left", font=("DejaVu Sans", 8),
+        ).pack(fill="x", pady=(6, 0))
+        tk.Label(
             sec, textvariable=self.free_roam_elev_status_var,
             bg=PANEL, fg=MUTED, wraplength=300, justify="left", font=("DejaVu Sans", 8),
-        ).pack(fill="x", pady=(8, 0))
+        ).pack(fill="x", pady=(6, 0))
         tk.Label(
             sec,
-            text="Start takes ERG control (program 0) and begins recording. "
+            text="Start ride takes ERG control (program 0) and begins recording. "
                  "Stop releases control and saves the ride as a GPX file with "
                  "power, cadence, heart rate and OSM map data. "
-                 "Keys: 0..9 = crossing, W/Up = Gear +, S/Down = Gear -.",
+                 "Keys: 0..9 = crossing, + = Gear +, - = Gear - (numpad too).",
             bg=PANEL, fg=MUTED, wraplength=300, justify="left", font=("DejaVu Sans", 8),
-        ).pack(fill="x", pady=(8, 0))
+        ).pack(fill="x", pady=(6, 0))
 
         sec = self._section(column, "Virtual rider")
+        btns = tk.Frame(sec, bg=PANEL)
+        btns.pack(fill="x")
+        ttk.Button(btns, text="START", style="Accent.TButton",
+                   command=self._start_free_roam_virtual_ride).pack(side="left")
+        ttk.Button(btns, text="STOP", style="Danger.TButton",
+                   command=self._stop_free_roam_virtual_ride).pack(side="left", padx=6)
+        gear_row = tk.Frame(sec, bg=PANEL)
+        gear_row.pack(fill="x", pady=(6, 0))
+        ttk.Button(gear_row, text="Gear -", width=8, padding=GEAR_BUTTON_PADDING,
+                   command=lambda: self._shift_gear(-1)).pack(side="left")
+        tk.Label(gear_row, textvariable=self.gear_live_var, bg=PANEL, fg=GREEN,
+                 anchor="w", justify="left", font=("DejaVu Sans", 8, "bold")
+                 ).pack(side="left", fill="x", expand=True, padx=6)
+        ttk.Button(gear_row, text="Gear +", width=8, padding=GEAR_BUTTON_PADDING,
+                   command=lambda: self._shift_gear(1)).pack(side="left")
         tk.Label(sec, textvariable=self.virtual_ride_status_var, bg=PANEL, fg=MUTED,
-                 wraplength=300, justify="left").pack(fill="x")
+                 wraplength=300, justify="left").pack(fill="x", pady=(8, 0))
         tk.Label(
             sec,
-            text="With 'VIRTUAL RIDER' selected in the connection bar, Start ride "
-                 "uses the fixed cadence and gear rollouts from User data; "
-                 "resistance follows the configured formula and the grade at the "
-                 "current map point.",
+            text="Select VIRTUAL RIDER in the connection drop-down, then press "
+                 "START (or Start ride). Speed comes from the selected gear and the "
+                 "fixed cadence in User data; resistance follows the formula and the "
+                 "grade at the current OSM map point. Shift gears at any time.",
             bg=PANEL, fg=MUTED, wraplength=300, justify="left", font=("DejaVu Sans", 8),
         ).pack(fill="x", pady=(8, 0))
 
@@ -1767,6 +1825,9 @@ class DaumApp(tk.Tk):
     def _save_free_roam_settings(self) -> None:
         patch = {
             "route_color": self.route_color_var.get().strip() or DEFAULT_ROUTE_COLOR,
+            "gpx_route_color": (
+                self.gpx_route_color_var.get().strip() or DEFAULT_GPX_ROUTE_COLOR
+            ),
             "free_roam": {"allowed_highways": self._selected_free_roam_highways()},
         }
         try:
@@ -1785,11 +1846,19 @@ class DaumApp(tk.Tk):
                     btn.config(bg=color, activebackground=color)
                 except Exception:
                     pass
+        gpx_color = self.gpx_route_color_var.get().strip() or DEFAULT_GPX_ROUTE_COLOR
+        for attr in ("user_gpx_route_color_button",):
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                try:
+                    btn.config(bg=gpx_color, activebackground=gpx_color)
+                except Exception:
+                    pass
 
     def _on_choose_route_color(self) -> None:
         chosen = colorchooser.askcolor(
             color=self.route_color_var.get().strip() or DEFAULT_ROUTE_COLOR,
-            title="Choose route / OSM way color",
+            title="Choose Free-Roam way color",
         )
         if not chosen or not chosen[1]:
             return
@@ -1800,11 +1869,29 @@ class DaumApp(tk.Tk):
         self.route_color_var.set(color)
         self._apply_route_color_to_buttons()
         self._save_free_roam_settings()
+        self._fr_map_render_key = None
+        self._draw_free_roam_map(force_full=True)
+        self._log(f"Free-Roam way highlight color set to {color}.", "ok")
+
+    def _on_choose_gpx_route_color(self) -> None:
+        chosen = colorchooser.askcolor(
+            color=self.gpx_route_color_var.get().strip() or DEFAULT_GPX_ROUTE_COLOR,
+            title="Choose GPX route color",
+        )
+        if not chosen or not chosen[1]:
+            return
+        color = str(chosen[1]).strip()
+        if not self._valid_tk_color(color):
+            messagebox.showerror("Invalid color", "Please choose a valid hex color.")
+            return
+        self.gpx_route_color_var.set(color)
+        self._apply_route_color_to_buttons()
+        self._save_free_roam_settings()
         self._map_render_key = None
         self._fr_map_render_key = None
         self._draw_gpx_map(force_full=True)
         self._draw_free_roam_map(force_full=True)
-        self._log(f"Route / OSM way color set to {color}.", "ok")
+        self._log(f"GPX route color set to {color}.", "ok")
 
     def _on_free_roam_highways_changed(self) -> None:
         self._save_free_roam_settings()
@@ -1834,6 +1921,18 @@ class DaumApp(tk.Tk):
         if point is None:
             point = route.points[0]
         return float(point.lat), float(point.lon)
+
+    def _gpx_route_center(self) -> Optional[tuple[float, float]]:
+        """Center of the loaded GPX route bounds (same map area as GPX route)."""
+        bounds = self._gpx_bounds()
+        if bounds is None:
+            return None
+        return ((bounds[0] + bounds[2]) / 2.0, (bounds[1] + bounds[3]) / 2.0)
+
+    @staticmethod
+    def _point_to_route_metrics(lat: float, lon: float, route) -> tuple[float, float]:
+        """Return (distance_m, distance_along_route_m) of a point to a GPX route."""
+        return route_point_metrics(lat, lon, getattr(route, "points", None) or [])
 
     def _on_free_roam_coord_entry_edited(self, _event=None) -> None:
         self._fr_coords_auto_from_gpx = False
@@ -1874,13 +1973,21 @@ class DaumApp(tk.Tk):
         self.free_roam_lat_var.set(f"{coords[0]:.6f}")
         self.free_roam_lon_var.set(f"{coords[1]:.6f}")
         self._fr_coords_auto_from_gpx = True
-        self.free_roam_center = coords
+        center = self._gpx_route_center() or coords
+        self.free_roam_center = center
+        self._fr_view_auto_gpx = True
+        self._fr_gpx_map_mode = True
+        self._fr_gpx_route_left = False
         self._fr_map_render_key = None
+        if hasattr(self, "fr_zoom_combo"):
+            self.fr_zoom_combo.set("auto")
         self._log(
             f"Free-Roam start taken from GPX route at {coords[0]:.5f}, {coords[1]:.5f}.",
             "ok",
         )
-        self._load_free_roam_area(coords[0], coords[1])
+        self._load_free_roam_area(
+            coords[0], coords[1], reset=True, view_center=center
+        )
 
     def _autoload_free_roam_position(self) -> None:
         if self.free_roam_lat_var.get().strip() and self.free_roam_lon_var.get().strip():
@@ -1913,6 +2020,9 @@ class DaumApp(tk.Tk):
         return (coords[0], coords[1]) if coords else None
 
     def _load_free_roam_area_from_ui(self) -> None:
+        if self.free_roam_running:
+            messagebox.showinfo("Free-Roam", "Stop the running Free-Roam ride first.")
+            return
         coords = self._free_roam_coords_from_ui()
         if coords is None:
             messagebox.showwarning(
@@ -1920,7 +2030,9 @@ class DaumApp(tk.Tk):
             )
             return
         self._fr_start_point = None
-        self._load_free_roam_area(*coords)
+        self._fr_view_auto_gpx = False
+        self._fr_gpx_map_mode = False
+        self._load_free_roam_area(*coords, reset=True)
 
     def _fr_map_canvas_to_latlon(self, x: int, y: int):
         view = getattr(self, "_fr_map_view", None)
@@ -1932,6 +2044,9 @@ class DaumApp(tk.Tk):
         return tile_to_latlon(px / TILE_SIZE, py / TILE_SIZE, zoom)
 
     def _load_free_roam_area_from_map_click(self) -> None:
+        if self.free_roam_running:
+            messagebox.showinfo("Free-Roam", "Stop the running Free-Roam ride first.")
+            return
         latlon = self._fr_map_canvas_to_latlon(*self._fr_context_menu_xy or (0, 0))
         if latlon is None:
             return
@@ -1939,27 +2054,79 @@ class DaumApp(tk.Tk):
         self.free_roam_lon_var.set(f"{latlon[1]:.6f}")
         self._fr_coords_auto_from_gpx = False
         self._fr_start_point = latlon
-        self._load_free_roam_area(*latlon)
+        self._fr_view_auto_gpx = False
+        self._fr_gpx_map_mode = False
+        self._load_free_roam_area(*latlon, reset=True)
 
     def _reload_free_roam_area(self) -> None:
-        coords = self.free_roam_center or self._free_roam_coords_from_ui()
+        if self.free_roam_running:
+            messagebox.showinfo("Free-Roam", "Stop the running Free-Roam ride first.")
+            return
+        coords = self._free_roam_coords_from_ui() or self.free_roam_center
         if coords is None:
             messagebox.showwarning("Free-Roam", "Load an OSM area first.")
             return
-        self._load_free_roam_area(*coords, force=True)
+        self._load_free_roam_area(
+            *coords, force=True, reset=True, view_center=self.free_roam_center
+        )
 
-    def _load_free_roam_area(self, lat: float, lon: float, force: bool = False) -> None:
-        if self._fr_load_inflight:
+    def _reset_free_roam_network(self) -> None:
+        """Forget loaded OSM data (used when a new GPX route defines the area)."""
+        if self.free_roam_running:
             return
+        # Invalidate any in-flight fetch/prefetch; its stale result is ignored.
+        self._fr_load_gen += 1
+        self._fr_load_inflight = False
+        self._fr_pending_request = None
+        self._fr_prefetch_failures = 0
+        self.free_roam_network = None
+        self.free_roam_ride = None
+        self._fr_loaded_centers = []
+        self._fr_map_render_key = None
+        if hasattr(self, "free_roam_elev_status_var"):
+            self.free_roam_elev_status_var.set("Elevation: --")
+
+    def _fr_area_covered(self, lat: float, lon: float) -> bool:
+        for clat, clon in self._fr_loaded_centers:
+            if haversine_m(lat, lon, clat, clon) <= FR_AREA_COVER_RADIUS_M:
+                return True
+        return False
+
+    def _load_free_roam_area(self, lat: float, lon: float, force: bool = False,
+                             reset: bool = False, prefetch: bool = False,
+                             view_center: Optional[tuple[float, float]] = None) -> bool:
+        """Fetch OSM ways around (lat, lon).
+
+        ``reset`` replaces the current OSM graph (new GPX track / manual area);
+        otherwise (``prefetch`` or riding on) the fetched nodes/ways are merged
+        into the existing graph so the rider can keep riding seamlessly.
+        """
+        if reset and self.free_roam_running:
+            return False
+        if self._fr_load_inflight and not reset:
+            return False
+        if reset:
+            # Supersede any in-flight fetch (its stale result is dropped by gen)
+            # and start a fresh OSM graph for the new area/GPX route.
+            self._fr_load_gen += 1
+            self._fr_load_inflight = False
+            self._fr_pending_request = None
+            self._reset_free_roam_network()
         self._fr_load_inflight = True
         self._fr_load_gen += 1
         gen = self._fr_load_gen
-        self.free_roam_center = (float(lat), float(lon))
-        self.free_roam_lat_var.set(f"{lat:.6f}")
-        self.free_roam_lon_var.set(f"{lon:.6f}")
-        self.free_roam_status_var.set(
-            f"Loading OSM ways near {lat:.5f}, {lon:.5f} (Overpass API)..."
-        )
+        self._fr_pending_request = {
+            "lat": float(lat), "lon": float(lon), "reset": bool(reset),
+            "prefetch": bool(prefetch), "view_center": view_center,
+        }
+        if not prefetch:
+            center = view_center if view_center is not None else (float(lat), float(lon))
+            self.free_roam_center = (float(center[0]), float(center[1]))
+            self.free_roam_lat_var.set(f"{lat:.6f}")
+            self.free_roam_lon_var.set(f"{lon:.6f}")
+            self.free_roam_status_var.set(
+                f"Loading OSM ways near {lat:.5f}, {lon:.5f} (Overpass API)..."
+            )
 
         def worker():
             try:
@@ -1973,7 +2140,72 @@ class DaumApp(tk.Tk):
             threading.Thread(target=worker, name="FreeRoamOSM", daemon=True).start()
         except Exception as exc:
             self._fr_load_inflight = False
-            self.free_roam_status_var.set(f"OSM load failed: {exc}")
+            self._fr_pending_request = None
+            if not prefetch:
+                self.free_roam_status_var.set(f"OSM load failed: {exc}")
+            return False
+        return True
+
+    def _maybe_schedule_free_roam_prefetch(self, delay_ms: int = 600) -> None:
+        after_id = getattr(self, "_fr_prefetch_after_id", None)
+        if after_id:
+            try:
+                self.after_cancel(after_id)
+            except Exception:
+                pass
+        try:
+            self._fr_prefetch_after_id = self.after(
+                delay_ms, self._maybe_prefetch_free_roam_area
+            )
+        except Exception:
+            self._fr_prefetch_after_id = None
+
+    def _maybe_prefetch_free_roam_area(self) -> None:
+        """Preload OSM ways along the GPX route ahead and around the rider."""
+        self._fr_prefetch_after_id = None
+        if self._fr_load_inflight:
+            return
+        if self._fr_prefetch_failures >= 3:
+            return  # give up until the next GPX load / ride start
+        if not self._free_roam_tab_selected() and not self.free_roam_running:
+            return
+        if self.free_roam_network is None:
+            return
+        ride = self.free_roam_ride
+        pos = None
+        if ride is not None and (self.free_roam_running or self._free_roam_tab_selected()):
+            pos = ride.position(with_grade=False)
+            if not self._fr_area_covered(pos.lat, pos.lon):
+                self._load_free_roam_area(pos.lat, pos.lon, prefetch=True)
+                return
+        # While the GPX route overlay is still active, keep OSM ways loaded a
+        # few kilometres ahead along the GPX track (background, merged).
+        if (self.gpx_route is None or not self.gpx_route.points
+                or getattr(self, "_fr_gpx_route_left", False)):
+            return
+        route = self.gpx_route
+        if pos is not None:
+            _dist, along = self._point_to_route_metrics(pos.lat, pos.lon, route)
+        else:
+            coords = self._gpx_start_coords()
+            if coords is None:
+                return
+            _dist, along = self._point_to_route_metrics(coords[0], coords[1], route)
+        window_start = max(0.0, along - 100.0)
+        window_end = along + FR_PREFETCH_AHEAD_M
+        next_sample_d = window_start
+        target = None
+        for pt in route.points:
+            if pt.distance_m < next_sample_d:
+                continue
+            if pt.distance_m > window_end:
+                break
+            if not self._fr_area_covered(pt.lat, pt.lon):
+                target = (pt.lat, pt.lon)
+                break
+            next_sample_d = pt.distance_m + FR_PREFETCH_SPACING_M
+        if target is not None:
+            self._load_free_roam_area(target[0], target[1], prefetch=True)
 
     def _poll_free_roam_queue(self) -> None:
         """Apply completed OSM area loads on the Tk main thread."""
@@ -1983,34 +2215,78 @@ class DaumApp(tk.Tk):
                 if kind != "area" or gen != self._fr_load_gen:
                     continue
                 self._fr_load_inflight = False
+                req = self._fr_pending_request or {}
+                self._fr_pending_request = None
+                prefetch = bool(req.get("prefetch"))
+                reset = bool(req.get("reset"))
+                req_lat = float(req.get("lat", 0.0))
+                req_lon = float(req.get("lon", 0.0))
                 if error or nodes is None:
-                    self.free_roam_status_var.set(f"OSM load failed: {error}")
-                    self._log(f"Free-Roam OSM load failed: {error}", "error")
+                    if not prefetch:
+                        self.free_roam_status_var.set(f"OSM load failed: {error}")
+                        self._log(f"Free-Roam OSM load failed: {error}", "error")
+                    elif req.get("prefetch"):
+                        self._fr_prefetch_failures = getattr(
+                            self, "_fr_prefetch_failures", 0
+                        ) + 1
+                        if self._fr_prefetch_failures < 3:
+                            self._maybe_schedule_free_roam_prefetch(
+                                1500 * self._fr_prefetch_failures
+                            )
                     continue
+                self._fr_prefetch_failures = 0
                 allowed = self._selected_free_roam_highways()
-                self.free_roam_network = OsmNetwork(
-                    nodes, ways, allowed, elevation_source=source
-                )
+                merged = False
+                if reset or self.free_roam_network is None:
+                    self.free_roam_network = OsmNetwork(
+                        nodes, ways, allowed, elevation_source=source
+                    )
+                    self._fr_loaded_centers = []
+                    if not self.free_roam_running:
+                        self.free_roam_ride = None
+                else:
+                    merged = True
+                    net = self.free_roam_network
+                    ride = self.free_roam_ride
+                    lock = getattr(ride, "_lock", None) if ride is not None else None
+                    if lock is not None:
+                        with lock:
+                            net.add_data(nodes, ways, elevation_source=source)
+                    else:
+                        net.add_data(nodes, ways, elevation_source=source)
+                self._fr_loaded_centers.append((req_lat, req_lon))
                 ridable = len(self.free_roam_network.allowed_way_list())
-                if ridable == 0:
-                    self.free_roam_status_var.set(
-                        "OSM area loaded, but no ways match the enabled highway types. "
-                        "Enable more types in User data -> free-roam."
+                if not prefetch:
+                    if ridable == 0:
+                        self.free_roam_status_var.set(
+                            "OSM area loaded, but no ways match the enabled highway types. "
+                            "Enable more types in User data -> free-roam."
+                        )
+                    else:
+                        self.free_roam_status_var.set(
+                            f"OSM area ready: {ridable} ridable ways, {len(self._fr_loaded_centers)} "
+                            f"area(s) loaded, elevation {source}."
+                        )
+                    self.free_roam_elev_status_var.set(f"Elevation: {source}")
+                    self._fr_map_render_key = None
+                    if self._free_roam_tab_selected():
+                        self._draw_free_roam_map(force_full=True)
+                        self._refresh_free_roam_info()
+                        self._maybe_update_mapillary(pane="free_roam")
+                    self._log(
+                        f"Free-Roam OSM area loaded: {ridable} ridable ways "
+                        f"({len(nodes)} nodes, elevation {source}).",
+                        "ok",
                     )
                 else:
-                    self.free_roam_status_var.set(
-                        f"OSM area ready: {ridable} ridable ways, elevation {source}."
-                    )
-                self.free_roam_elev_status_var.set(f"Elevation: {source}")
-                self._fr_map_render_key = None
-                self._draw_free_roam_map(force_full=True)
-                self._refresh_free_roam_info()
-                self._maybe_update_mapillary(pane="free_roam")
-                self._log(
-                    f"Free-Roam OSM area loaded: {ridable} ridable ways "
-                    f"({len(nodes)} nodes, elevation {source}).",
-                    "ok",
-                )
+                    # Background prefetch: merge silently, redraw if visible.
+                    self.free_roam_elev_status_var.set(f"Elevation: {source}")
+                    self._fr_map_render_key = None
+                    if self._free_roam_tab_selected():
+                        self._draw_free_roam_map()
+                        self._refresh_free_roam_crossing_ui_if_needed()
+                if not prefetch or merged:
+                    self._maybe_schedule_free_roam_prefetch(700)
         except queue.Empty:
             pass
         finally:
@@ -2019,10 +2295,26 @@ class DaumApp(tk.Tk):
             except Exception:
                 pass
 
+    def _refresh_free_roam_crossing_ui_if_needed(self) -> None:
+        """Update crossing labels after prefetched ways were merged into the graph."""
+        ride = self.free_roam_ride
+        if ride is not None and ride.waiting and ride.crossing is not None:
+            try:
+                with ride._lock:
+                    ride._refresh_crossing(ride.crossing.node_id)
+            except Exception:
+                pass
+            self._update_free_roam_crossing_ui()
+            self._refresh_free_roam_info()
+
     def _center_free_roam_map(self) -> None:
         pos = self._free_roam_position()
+        route_center = self._gpx_route_center()
         if pos is not None:
             self.free_roam_center = (pos.lat, pos.lon)
+        elif route_center is not None and self._fr_gpx_map_mode:
+            self.free_roam_center = route_center
+            self._fr_view_auto_gpx = True
         elif self.free_roam_center is None:
             self._autoload_free_roam_position()
             coords = self._free_roam_coords_from_ui()
@@ -2039,11 +2331,19 @@ class DaumApp(tk.Tk):
         choice = (
             self.fr_zoom_combo.get() if hasattr(self, "fr_zoom_combo") else "auto"
         ).strip().lower()
-        try:
-            zoom = 16 if choice == "auto" else max(13, min(17, int(choice)))
-        except (TypeError, ValueError):
-            zoom = 16
+        if choice == "auto":
+            # Same map area as the GPX route tab: fit the loaded GPX track.
+            bounds = self._gpx_bounds()
+            zoom = (choose_zoom(bounds, w, h, pad_px=40)
+                    if (bounds is not None and self._fr_gpx_map_mode) else 16)
+        else:
+            try:
+                zoom = max(2, min(17, int(choice)))
+            except (TypeError, ValueError):
+                zoom = 16
         center = self.free_roam_center
+        if center is None and self._fr_view_auto_gpx:
+            center = self._gpx_route_center()
         if center is None and self.free_roam_ride is not None:
             p = self.free_roam_ride.position(with_grade=False)
             center = (p.lat, p.lon)
@@ -2091,6 +2391,53 @@ class DaumApp(tk.Tk):
         self._start_tile_download(view_bounds, zoom, cache_dir, needed=len(needed), auto=False)
 
     # ------------------------------------------------- free-roam map drawing
+    def _fr_gpx_overlay_visible(self) -> bool:
+        route = getattr(self, "gpx_route", None)
+        return bool(
+            route is not None and getattr(route, "points", None)
+            and not getattr(self, "_fr_gpx_route_left", False)
+        )
+
+    def _fr_gpx_tolerance_m(self) -> float:
+        return route_tolerance_m(float(getattr(self, "_fr_gpx_dist_baseline", 0.0)))
+
+    def _free_roam_lookahead_point(self, ahead_m: float = 35.0):
+        ride = self.free_roam_ride
+        if ride is None:
+            return None
+        net = ride.network
+        target = ride.pos_m + ride.direction * ahead_m
+        target = max(0.0, min(net.way_length_m(ride.way_id), target))
+        xyz = net.point_on_way(ride.way_id, target)
+        return (xyz[0], xyz[1]) if xyz is not None else None
+
+    def _update_fr_gpx_route_visibility(self, point=None, ahead_point=None) -> None:
+        """Hide the GPX reference line once the rider leaves the GPX route.
+
+        The line stays visible while the current OSM position (and a short
+        look-ahead on the current way) is close to the GPX track.  Leaving at a
+        crossing (or turning onto a way diverging from the track) hides it
+        immediately; the rider is then free to roam anywhere in the OSM area.
+        """
+        if not self._fr_gpx_overlay_visible():
+            return
+        route = self.gpx_route
+        ride = self.free_roam_ride
+        if point is None and ride is not None:
+            point = ride.position(with_grade=False)
+        if point is None:
+            return
+        tol = self._fr_gpx_tolerance_m()
+        dist, _along = self._point_to_route_metrics(point.lat, point.lon, route)
+        left = dist > tol
+        if not left and ahead_point is not None:
+            d_ahead, _a = self._point_to_route_metrics(ahead_point[0], ahead_point[1], route)
+            left = d_ahead > tol
+        if left:
+            self._fr_gpx_route_left = True
+            self._fr_map_render_key = None
+            self._log("Rider left the GPX route: GPX reference line hidden.", "ok")
+
     def _draw_free_roam_map(self, force_full: bool = False) -> None:
         canvas = getattr(self, "fr_map_canvas", None)
         if canvas is None or not self._free_roam_tab_selected():
@@ -2125,10 +2472,15 @@ class DaumApp(tk.Tk):
             return (px - view_min_px), (py - view_min_py)
 
         color = self.route_color_var.get().strip() or DEFAULT_ROUTE_COLOR
+        gpx_color = self.gpx_route_color_var.get().strip() or DEFAULT_GPX_ROUTE_COLOR
+        gpx_overlay = (self.gpx_route if self._fr_gpx_overlay_visible() else None)
+        gpx_key = ((id(gpx_overlay), len(gpx_overlay.points),
+                    round(gpx_overlay.total_distance_m, 1))
+                   if gpx_overlay is not None else None)
         allowed = tuple(sorted(net.allowed_highways))
         render_key = (
             zoom, w, h, round(view_min_px, 2), round(view_min_py, 2),
-            color, allowed, len(net.ways),
+            color, allowed, len(net.ways), gpx_color, gpx_key,
         )
         if force_full or render_key != self._fr_map_render_key:
             canvas.delete("all")
@@ -2145,6 +2497,21 @@ class DaumApp(tk.Tk):
                 if len(coords) >= 4:
                     canvas.create_line(*coords, fill="#1f6feb", width=4, smooth=False)
                     canvas.create_line(*coords, fill=color, width=2, smooth=False)
+            # GPX route as a darker reference line while the rider is still on it.
+            if gpx_overlay is not None and gpx_overlay.points:
+                gcoords = []
+                pts = gpx_overlay.points
+                step = max(1, len(pts) // 1500)
+                for p in pts[::step]:
+                    x, y = to_canvas(p.lat, p.lon)
+                    gcoords.extend((x, y))
+                last_p = pts[-1]
+                lx, ly = to_canvas(last_p.lat, last_p.lon)
+                if len(gcoords) >= 2 and (gcoords[-2] != lx or gcoords[-1] != ly):
+                    gcoords.extend((lx, ly))
+                if len(gcoords) >= 4:
+                    canvas.create_line(*gcoords, fill="#0e2438", width=7, smooth=False)
+                    canvas.create_line(*gcoords, fill=gpx_color, width=4, smooth=False)
             canvas.create_rectangle(6, h - 24, 430, h - 6, fill="#f4f4f0", outline="#bbb")
             canvas.create_text(
                 10, h - 15, anchor="w",
@@ -2275,6 +2642,7 @@ class DaumApp(tk.Tk):
         new_cx = (cx_px - dx) % (n * TILE_SIZE)
         new_cy = max(0.0, min((n * TILE_SIZE) - 1.0, cy_px - dy))
         self.free_roam_center = tile_to_latlon(new_cx / TILE_SIZE, new_cy / TILE_SIZE, zoom)
+        self._fr_view_auto_gpx = False
         self._fr_map_render_key = None
         self._draw_free_roam_map(force_full=True)
 
@@ -2301,7 +2669,7 @@ class DaumApp(tk.Tk):
         if delta == 0:
             return
         old_zoom = int(getattr(self, "_fr_map_zoom", 16))
-        new_zoom = max(13, min(17, old_zoom + delta))
+        new_zoom = max(2, min(17, old_zoom + delta))
         if new_zoom == old_zoom:
             return
         params = self._free_roam_map_params()
@@ -2350,6 +2718,7 @@ class DaumApp(tk.Tk):
         self.free_roam_lat_var.set(f"{latlon[0]:.6f}")
         self.free_roam_lon_var.set(f"{latlon[1]:.6f}")
         self.free_roam_center = latlon
+        self._fr_view_auto_gpx = False
         self.free_roam_status_var.set(
             f"Starting point set: {latlon[0]:.5f}, {latlon[1]:.5f} "
             f"({near[3]:.0f} m to nearest ridable way)."
@@ -2362,6 +2731,48 @@ class DaumApp(tk.Tk):
         if self.free_roam_ride is not None:
             return self.free_roam_ride.position(window_m=self._grade_window_m())
         return None
+
+    def _autoload_free_roam_area_for_gpx(self, coords=None) -> None:
+        """Load the OSM area around the GPX start point while Free-Roam is shown."""
+        if not self._free_roam_tab_selected() or self.free_roam_running:
+            return
+        if coords is None:
+            coords = self._gpx_start_coords()
+        if coords is None:
+            return
+        if self._fr_load_inflight:
+            try:
+                self.after(500, lambda c=coords: self._autoload_free_roam_area_for_gpx(c))
+            except Exception:
+                pass
+            return
+        center = self._gpx_route_center() or (coords[0], coords[1])
+        self.free_roam_center = center
+        self._fr_view_auto_gpx = True
+        self._fr_gpx_map_mode = True
+        self._fr_gpx_route_left = False
+        self._fr_map_render_key = None
+        if hasattr(self, "fr_zoom_combo"):
+            self.fr_zoom_combo.set("auto")
+        self._load_free_roam_area(
+            coords[0], coords[1], reset=True, view_center=center
+        )
+
+    def _start_free_roam_virtual_ride(self) -> None:
+        if not self.virtual_mode or self.worker is None or not self.connected:
+            messagebox.showwarning(
+                "Virtual rider",
+                "Select 'VIRTUAL RIDER' in the connection drop-down and press Connect first.",
+            )
+            return
+        if self.free_roam_running:
+            messagebox.showinfo("Free-Roam", "A Free-Roam ride is already running.")
+            return
+        self._start_free_roam_ride()
+
+    def _stop_free_roam_virtual_ride(self) -> None:
+        if self.free_roam_running:
+            self._stop_free_roam_ride()
 
     def _start_free_roam_ride(self) -> None:
         if self.free_roam_running:
@@ -2415,6 +2826,18 @@ class DaumApp(tk.Tk):
         self._fr_last_profile_draw = 0.0
         self._fr_last_center_time = 0.0
         self._fr_last_grade_pct = 0.0
+        self._fr_view_auto_gpx = False
+        self._fr_prefetch_failures = 0
+        self._fr_gpx_route_left = True
+        self._fr_gpx_dist_baseline = 0.0
+        route = getattr(self, "gpx_route", None)
+        if route is not None and getattr(route, "points", None):
+            dist0 = self._point_to_route_metrics(start[0], start[1], route)[0]
+            if dist0 <= 80.0:
+                # Starting on the GPX route: show the darker reference line
+                # until the rider leaves the route.
+                self._fr_gpx_route_left = False
+                self._fr_gpx_dist_baseline = dist0
         self._fr_start_distance_km = 0.0 if self.virtual_mode else (
             float(self.last_data.distance_km) if self.last_data else 0.0
         )
@@ -2469,6 +2892,7 @@ class DaumApp(tk.Tk):
         self._draw_free_roam_profile()
         self._draw_free_roam_map(force_full=True)
         self._maybe_update_mapillary(pane="free_roam", force=True)
+        self._maybe_schedule_free_roam_prefetch(400)
 
     def _apply_free_roam_target(self, force: bool = False) -> None:
         ride = self.free_roam_ride
@@ -2524,6 +2948,16 @@ class DaumApp(tk.Tk):
             self.free_roam_last_applied_watts = watts
         else:
             self._apply_free_roam_target(force=False)
+        # GPX reference line disappears as soon as the rider leaves the route.
+        if self._fr_gpx_overlay_visible():
+            p_now = ride.position(with_grade=False)
+            self._update_fr_gpx_route_visibility(
+                p_now, self._free_roam_lookahead_point(35.0)
+            )
+        # Keep OSM ways loaded around the rider and along the GPX route ahead.
+        if now - self._fr_last_prefetch_check >= FR_PREFETCH_POLL_S:
+            self._fr_last_prefetch_check = now
+            self._maybe_schedule_free_roam_prefetch(50)
         # Keep the ride state machine advancing even when another main tab is
         # visible, but only touch the (hidden) Free-Roam widgets while shown.
         if not self._free_roam_tab_selected():
@@ -2687,6 +3121,12 @@ class DaumApp(tk.Tk):
             return False
         if not ride.choose(number):
             return False
+        if self._fr_gpx_overlay_visible():
+            # Leaving the GPX route at the crossing hides its reference line
+            # right away (look 40 m ahead along the newly chosen way).
+            self._update_fr_gpx_route_visibility(
+                ride.position(with_grade=False), self._free_roam_lookahead_point(40.0)
+            )
         self._fr_map_render_key = None
         self._fr_last_frame_time = time.monotonic()
         self._update_free_roam_crossing_ui()
@@ -2788,7 +3228,7 @@ class DaumApp(tk.Tk):
         if ride is None:
             self._set_fr_info_text(
                 "Load an OSM area, then start a Free-Roam ride.\n"
-                "Use 0..9 at junctions; W/S or Up/Down shift gears."
+                "Use 0..9 at junctions; + / - (also numpad) shift gears."
             )
             return
         if point is None:
@@ -3268,8 +3708,9 @@ class DaumApp(tk.Tk):
                 "fixed cadence; shifting gears changes its speed and "
                 "resistance power. Grade is Gaussian-averaged over the configured "
                 "interval and speed is low-passed (-20 dB in 3 s) to smooth "
-                "ascent and gear-shift power. Shortcuts: W / Up = Gear +, "
-                "S / Down = Gear -. Global for all person slots; 'Save locally' "
+                "ascent and gear-shift power. Shortcuts: + = Gear +, "
+                "- = Gear - (main keyboard or numpad). Global for all person "
+                "slots; 'Save locally' "
                 "keeps all values."
             ),
             bg=PANEL, fg=MUTED, wraplength=1200, justify="left",
@@ -3304,15 +3745,31 @@ class DaumApp(tk.Tk):
             color_row, textvariable=self.route_color_var, bg=PANEL, fg=FG,
             font=("DejaVu Sans", 9, "bold"),
         ).pack(side="left", padx=(0, 12))
-        ttk.Button(color_row, text="Choose route color",
+        ttk.Button(color_row, text="Choose Free-Roam way color",
                    command=self._on_choose_route_color).pack(side="left")
+        gpx_color_row = tk.Frame(sec, bg=PANEL)
+        gpx_color_row.grid(row=5, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        self.user_gpx_route_color_button = tk.Button(
+            gpx_color_row, text="  ", bg=self.gpx_route_color_var.get(),
+            activebackground=self.gpx_route_color_var.get(),
+            relief="groove", bd=1, width=3, command=self._on_choose_gpx_route_color,
+        )
+        self.user_gpx_route_color_button.pack(side="left", padx=(0, 8))
+        tk.Label(
+            gpx_color_row, textvariable=self.gpx_route_color_var, bg=PANEL, fg=FG,
+            font=("DejaVu Sans", 9, "bold"),
+        ).pack(side="left", padx=(0, 12))
+        ttk.Button(gpx_color_row, text="Choose GPX route color",
+                   command=self._on_choose_gpx_route_color).pack(side="left")
         tk.Label(
             sec,
-            text="Highlighted ways on the Free-Roam map use this color; it also "
-                 "sets the GPX route line color. Saved with 'Save locally'.",
+            text="The Free-Roam way color highlights allowed OSM ways on the Free-Roam "
+                 "map. The GPX route color draws the loaded GPX route line in the GPX "
+                 "route tab and (darker, as a reference) in the Free-Roam map. "
+                 "Saved with 'Save locally'.",
             bg=PANEL, fg=MUTED, wraplength=1200, justify="left",
             font=("DejaVu Sans", 8),
-        ).grid(row=5, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         note = tk.Frame(right, bg=BG)
         note.pack(fill="x", pady=(0, 10))
@@ -4028,6 +4485,9 @@ class DaumApp(tk.Tk):
                 "user_profile": profile,
                 "altitude_resistance": altitude,
                 "route_color": self.route_color_var.get().strip() or DEFAULT_ROUTE_COLOR,
+                "gpx_route_color": (
+                    self.gpx_route_color_var.get().strip() or DEFAULT_GPX_ROUTE_COLOR
+                ),
                 "free_roam": {
                     "allowed_highways": self._selected_free_roam_highways(),
                 },
@@ -4583,14 +5043,23 @@ class DaumApp(tk.Tk):
 
     # -------------------------------------------------------------------- log
     # ------------------------------------------------------------------- GPX
-    def _load_gpx_file(self) -> None:
+    def _load_gpx_file(self, from_free_roam: bool = False) -> None:
         if self.gpx_running:
             messagebox.showwarning("Route running", "Stop the GPX route before loading another file.")
+            return
+        if from_free_roam and self.free_roam_running:
+            messagebox.showwarning(
+                "Free-Roam running", "Stop the Free-Roam ride before loading another GPX file."
+            )
             return
         path = self._ask_gpx_file()
         if not path:
             return
-        self._load_gpx_from_path(path, remember=True)
+        if from_free_roam:
+            self._fr_take_next_gpx_start = True
+        ok = self._load_gpx_from_path(path, remember=True)
+        if not ok:
+            self._fr_take_next_gpx_start = False
 
     def _load_gpx_from_path(self, path: str, remember: bool = True) -> bool:
         try:
@@ -4681,11 +5150,39 @@ class DaumApp(tk.Tk):
         self._refresh_gpx_info()
         self._redraw_gpx_route()
         self._draw_gpx_map()
-        # The GPX track also provides the Free-Roam starting point.
-        self._sync_free_roam_coords_from_gpx()
+        # The GPX track also defines the Free-Roam starting point, the Free-Roam
+        # map area and the reference route shown there.
+        take = bool(getattr(self, "_fr_take_next_gpx_start", False))
+        self._fr_take_next_gpx_start = False
+        if take:
+            self._fr_coords_auto_from_gpx = False
+        self._sync_free_roam_coords_from_gpx(force=take)
+        self._fr_prefetch_failures = 0
+        center = self._gpx_route_center()
+        if center is not None and not self.free_roam_running:
+            self.free_roam_center = center
+            self._fr_view_auto_gpx = True
+            self._fr_gpx_map_mode = True
+            self._fr_gpx_route_left = False
+            self._fr_map_render_key = None
+            if hasattr(self, "fr_zoom_combo"):
+                self.fr_zoom_combo.set("auto")
+        elif not self.free_roam_running:
+            self._fr_gpx_route_left = False
+        if not self.free_roam_running:
+            # The new GPX file defines a new Free-Roam map area.
+            self._reset_free_roam_network()
+            if self._free_roam_tab_selected() and center is not None:
+                coords = self._gpx_start_coords()
+                if coords is not None:
+                    self._load_free_roam_area(
+                        coords[0], coords[1], reset=True, view_center=center
+                    )
         # After loading a route, fetch Mapillary for the current/start position immediately.
         self._mly_reset("gpx")
         self._maybe_update_mapillary(force=bool(self.mapillary_auto_var.get()))
+        if self._free_roam_tab_selected():
+            self._maybe_update_mapillary(pane="free_roam")
 
     def _save_gpx_autoload_setting(self) -> None:
         try:
@@ -5143,17 +5640,21 @@ class DaumApp(tk.Tk):
             self._on_gear_changed()
 
     def _on_gear_shortcut(self, event: "tk.Event") -> str:
-        """W/Up = Gear +, S/Down = Gear -, 0..9 = Free-Roam crossing choice."""
+        """'+' = Gear +, '-' = Gear - (main keyboard and numpad), 0..9 = crossing."""
         if (event.state or 0) & (0x4 | 0x8 | 0x20 | 0x40 | 0x80):
             return ""  # ignore Ctrl/Alt/Meta combinations
         key = (event.keysym or "").lower()
+        char = getattr(event, "char", "") or ""
         focus = self.focus_get()
         if focus is not None and focus.winfo_class() in (
             "Entry", "TEntry", "Spinbox", "TSpinbox", "TCombobox", "Text", "Treeview"
         ):
             return ""  # do not hijack typing, spinboxes, lists or comboboxes
-        if key in ("w", "up", "s", "down"):
-            self._shift_gear(1 if key in ("w", "up") else -1)
+        if key in ("plus", "kp_add") or char == "+":
+            self._shift_gear(1)
+            return "break"
+        if key in ("minus", "kp_subtract") or char == "-":
+            self._shift_gear(-1)
             return "break"
         if key.isdigit() and len(key) == 1:
             ride = getattr(self, "free_roam_ride", None)
@@ -6329,7 +6830,9 @@ class DaumApp(tk.Tk):
             px, py = latlon_to_pixel(lat, lon, zoom)
             return (px - view_min_px), (py - view_min_py)
 
-        render_key = (zoom, w, h, round(view_min_px, 2), round(view_min_py, 2), round(scale, 6), len(route.points))
+        gpx_color = self.gpx_route_color_var.get().strip() or DEFAULT_GPX_ROUTE_COLOR
+        render_key = (zoom, w, h, round(view_min_px, 2), round(view_min_py, 2),
+                      round(scale, 6), len(route.points), gpx_color)
         if force_full or render_key != self._map_render_key:
             canvas.delete("all")
             canvas.create_rectangle(0, 0, w, h, fill="#dfe8d8", outline="")
@@ -6349,8 +6852,8 @@ class DaumApp(tk.Tk):
             if len(coords) >= 2 and (coords[-2] != x or coords[-1] != y):
                 coords.extend((x, y))
             if len(coords) >= 4:
-                canvas.create_line(*coords, fill="#1f6feb", width=4, smooth=False)
-                canvas.create_line(*coords, fill=self.route_color_var.get(), width=2, smooth=False)
+                canvas.create_line(*coords, fill="#0e2438", width=6, smooth=False)
+                canvas.create_line(*coords, fill=gpx_color, width=3, smooth=False)
 
             # start/end
             spt = route.points[0]
@@ -6719,9 +7222,9 @@ class DaumApp(tk.Tk):
             if point is None and ride is not None:
                 point = self._free_roam_position()
             if point is None:
-                # Before/after a ride: use the Free-Roam map center (or the
-                # start coordinates) so imagery is available while browsing.
-                coords = self.free_roam_center or self._free_roam_coords_from_ui()
+                # Before/after a ride: use the Free-Roam start coordinates (or
+                # the map center) so imagery is available while browsing.
+                coords = self._free_roam_coords_from_ui() or self.free_roam_center
                 if coords is not None:
                     point = GpxPoint(lat=float(coords[0]), lon=float(coords[1]), ele=0.0)
             heading = ride.heading_deg() if ride is not None else None
@@ -7356,6 +7859,16 @@ class DaumApp(tk.Tk):
                 self._on_webcam_activate()
             if selected == str(self.free_roam_tab):
                 self._on_webcam_activate_position()
+                if not self.free_roam_running:
+                    center = self._gpx_route_center()
+                    if center is not None and self._fr_view_auto_gpx:
+                        self.free_roam_center = center
+                        self._fr_map_render_key = None
+                    # The loaded GPX file defines the Free-Roam map area: load
+                    # its OSM ways automatically if nothing is loaded yet.
+                    if (self.free_roam_network is None and center is not None
+                            and not self._fr_load_inflight):
+                        self._autoload_free_roam_area_for_gpx()
                 self._refresh_free_roam_info()
                 self._refresh_free_roam_live_values()
                 self._draw_free_roam_profile()
@@ -7364,6 +7877,7 @@ class DaumApp(tk.Tk):
                 self._maybe_update_crossing_visibility_later()
                 if self.free_roam_network is not None:
                     self._maybe_update_mapillary(pane="free_roam")
+                    self._maybe_schedule_free_roam_prefetch(700)
         except Exception:
             pass
 

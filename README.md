@@ -34,13 +34,25 @@ tested without a bike.
     and selectable gear, applying the resistance formula live; live views
     (profile, OSM, Mapillary, split view) update just like with a real bike.
 - **Free-Roam tab**
-  - Ride interactively on real OSM streets and cyclepaths around any coordinate.
-  - Loads ridable ways from the Overpass API with a 7-day disk cache; missing
-    node elevations are filled from the shared Open-Meteo / Copernicus DEM
-    elevation lookup (cached locally).
+  - Ride interactively on real OSM streets and cyclepaths. The tab header and
+    the Split-view body are identical to the GPX route tab's **Split view**
+    (GPX file selector, *Auto-load last GPX on startup*, *Center map*, OSM /
+    Mapillary refresh rates, auto tiles, equal OSM + Mapillary panes, live
+    stats panel below them, right-hand webcam / ride / virtual rider column).
+    There is no Split view checkbox because Free-Roam is always split view.
+  - The loaded GPX track defines the Free-Roam map area and the starting point.
+    Its reference line is drawn in a darker, separately configurable color and
+    disappears as soon as the rider leaves the GPX route at a crossing; the
+    rider is then free to roam.
+  - Loads ridable ways from the Overpass API with a 7-day disk cache; around
+    the GPX start and automatically prefetched along the GPX route / around
+    the rider (merged while riding). Missing node elevations are filled from
+    the shared Open-Meteo / Copernicus DEM elevation lookup (cached locally).
   - Configurable allowed highway types (default: `primary`, `secondary`,
-    `tertiary`, `unclassified`, `service`, `cycleway`) and highlighted way color
-    (default light blue `#8fd3ff`, also used for GPX routes).
+    `tertiary`, `unclassified`, `service`, `cycleway`) and a Free-Roam way
+    highlight color (default light blue `#8fd3ff`), plus a separate GPX route
+    color (default darker blue `#2f6fb5`, used in the GPX route tab and the
+    Free-Roam reference line).
   - Only the single next junction directly ahead is considered. If that
     junction is not visible in the current OSM map view it is ignored and the
     ride continues without stopping. At a visible junction, numbered options
@@ -313,8 +325,9 @@ current step's target.
     shows the current gear prominently between extra-tall **Gear - / Gear +**
     buttons (the loaded-route status line is omitted there since the route
     details are shown in the bottom panel).
-    Keyboard shortcuts: **W** or **Up** shifts one gear up, **S** or **Down**
-    shifts one gear down (disabled while typing in input fields or lists).
+    Keyboard shortcuts: **+** shifts one gear up and **-** shifts one gear down
+    (both on the main keyboard and on the numpad; disabled while typing in
+    input fields or lists).
   - **Fixed cadence for virtual rider (rpm)** sets the constant cadence used by
     the virtual rider to derive speed from the selected gear.
   - **Grade averaging interval (m, Gaussian weighted)** defaults to **500 m**
@@ -395,32 +408,41 @@ current step's target.
 ### Free-Roam
 
 The **Free-Roam** main tab lets you ride streets and cyclepaths on the OSM map
-without preparing a GPX route. Its layout matches the GPX **Split view**: equal
-OSM map and Mapillary columns above a full-width stats panel (live
-HEARTRATE/CADENCE and one-row POWER/DIST/SPEED with the compact altitude
-profile), with the right-hand Nearest webcam / Crossing / ride controls column
-beside it.
+starting from the GPX route loaded in the **GPX route** tab. Its head is the
+same as the GPX route tab (GPX file selector with **Load GPX...** / **Clear**,
+*Auto-load last GPX on startup*, *Center map*, OSM / Mapillary refresh rates
+and auto tiles; no *Split view* checkbox because Free-Roam is always split
+view). Its body is the GPX **Split view**: equal OSM map and Mapillary columns
+above a full-width stats panel (live HEARTRATE/CADENCE and one-row
+POWER/DIST/SPEED with the compact altitude profile), with the right-hand
+Nearest webcam / Free-Roam ride / Virtual rider column beside it.
 
 1. Connect to the ergometer (real serial port, **SIMULATION**, or **VIRTUAL
    RIDER**).
-2. The Free-Roam starting point defaults to the current/start point of the GPX
-   route loaded in the **GPX route** tab (select a different start point there
-   and Free-Roam follows while its lat/lon fields were not edited manually).
-   Press **Use GPX start** to take the GPX point and load the OSM area around
-   it, or enter a starting latitude/longitude (or right-click the OSM map ->
-   *load OSM area here* / *set starting point*) and press **Load OSM area**.
-   Ways are fetched from Overpass (`https://overpass-api.de/api/interpreter`,
-   with a fallback server) and cached for 7 days in
-   `~/.cache/daum_ergometer/osm_ways`.
+2. Load a GPX track with the GPX selector in the Free-Roam head (or the **GPX
+   route** tab). The GPX track defines the Free-Roam map area (center/zoom
+   fitted to the route) and its current/start point is the Free-Roam starting
+   point. OSM ways around the start are fetched automatically from Overpass
+   (`https://overpass-api.de/api/interpreter`, with a fallback server, cached
+   for 7 days in `~/.cache/daum_ergometer/osm_ways`); further ways are
+   prefetched in the background along the GPX route ahead and around the rider
+   as needed, and merged into the loaded graph while riding. The start
+   lat/lon fields, **Load OSM area**, **Reload OSM**, **Use GPX start** and
+   right-click *load OSM area here* / *set starting point* remain available
+   in the **Free-Roam ride** section for manual starting points.
 3. In **User data** -> **free-roam** choose the allowed OSM highway types
    (`motorway`, `trunk`, `primary`, `secondary`, `tertiary`, `unclassified`,
-   `service`, `cycleway`) and pick the highlight color with **Choose route
-   color**. Enabled ways are highlighted on the Free-Roam map; the color also
-   sets the GPX route line color. **Save locally** persists both settings.
+   `service`, `cycleway`), the Free-Roam way highlight color (**Choose
+   Free-Roam way color**) and the separate GPX route color (**Choose GPX route
+   color**). Allowed ways are highlighted in the way color; the GPX route is
+   drawn in the GPX route color (darker by default) in the GPX route tab and
+   as reference line in Free-Roam. **Save locally** persists these settings.
 4. Press **Start ride**. The app takes ERG control (program 0), starts CSV
    recording and adjusts resistance from the global formula using the
    Gaussian-averaged grade at the current OSM map point (same averaging window
-   as GPX routes).
+   as GPX routes). The rider starts on the GPX route but is not bound to it:
+   at the next visible crossing any way can be chosen, and the darker GPX
+   reference line disappears as soon as the rider leaves the GPX route.
 5. Only **one** crossing is active at a time: the next junction directly ahead
    on your way. If that junction is outside the visible OSM map area (panned
    off-screen, zoomed out of view, or the Free-Roam tab is hidden) it is
@@ -439,9 +461,9 @@ beside it.
 
 With **VIRTUAL RIDER** selected, **Start ride** uses the fixed cadence and gear
 rollouts from **Resistance Calculation** and applies the formula live using the
-current OSM grade. **W**/**Up**, **S**/**Down**, **0**..**9**, OSM/Mapillary
-refresh rates, auto tile downloads, Mapillary token, webcam and IP-Radio all
-work here as on the GPX tab.
+current OSM grade. **+**, **-** (main keyboard or numpad), **0**..**9**,
+OSM/Mapillary refresh rates, auto tile downloads, Mapillary token, webcam and
+IP-Radio all work here as on the GPX tab.
 
 ### IP-Radio
 
