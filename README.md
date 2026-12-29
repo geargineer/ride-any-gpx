@@ -412,10 +412,15 @@ starting from the GPX route loaded in the **GPX route** tab. Its head is the
 same as the GPX route tab (GPX file selector with **Load GPX...** / **Clear**,
 *Auto-load last GPX on startup*, *Center map*, OSM / Mapillary refresh rates
 and auto tiles; no *Split view* checkbox because Free-Roam is always split
-view). Its body is the GPX **Split view**: equal OSM map and Mapillary columns
-above a full-width stats panel (live HEARTRATE/CADENCE and one-row
-POWER/DIST/SPEED with the compact altitude profile), with the right-hand
-Nearest webcam / Free-Roam ride / Virtual rider column beside it.
+view). Below the header one single-line panel combines the OSM controls
+(**Download map**, **Zoom**, **Reload map**) with all Mapillary controls
+(token, **Save**, **Fetch now**, **Open image**, **Auto**, **Radius m**).
+Under it are equally sized OSM map and Mapillary panes above a full-width
+stats panel (live HEARTRATE/CADENCE and one-row POWER/DIST/SPEED with the
+compact altitude profile), with the right-hand Nearest webcam / Free-Roam ride
+/ Virtual rider column beside it. The current position is shown with the same
+red crosshair marker as in the GPX route OSM map (the selected start point
+before a ride starts, the live rider position while riding).
 
 1. Connect to the ergometer (real serial port, **SIMULATION**, or **VIRTUAL
    RIDER**).

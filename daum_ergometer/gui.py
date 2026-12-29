@@ -1513,14 +1513,75 @@ class DaumApp(tk.Tk):
         body.columnconfigure(0, weight=1)
         body.rowconfigure(0, weight=1)
 
-        # Same structure as the GPX Split view: equal OSM + Mapillary columns
-        # above a full-width live rider data panel spanning both panes.
+        # Same structure as the GPX Split view: one shared control panel, equal
+        # OSM + Mapillary columns, full-width live rider data panel below both.
         left = tk.Frame(body, bg=BG)
         left.grid(row=0, column=0, sticky="nsew")
         left.columnconfigure(0, weight=1)
-        left.rowconfigure(0, weight=1)
+        left.rowconfigure(1, weight=1)
+
+        # Single control panel, one line: OSM controls (Download map, Zoom,
+        # Reload map) + all Mapillary controls (token, Save, Fetch now, Open
+        # image, Auto, Radius m).
+        toolbar = tk.Frame(
+            left, bg=PANEL, highlightbackground=BORDER, highlightthickness=1,
+        )
+        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        toolbar.columnconfigure(5, weight=1)  # token entry stretches
+        ttk.Button(
+            toolbar, text="Download map", command=self._download_free_roam_map,
+        ).grid(row=0, column=0, padx=(8, 4), pady=6)
+        tk.Label(toolbar, text="Zoom", bg=PANEL, fg=MUTED).grid(
+            row=0, column=1, sticky="w", padx=(0, 3)
+        )
+        self.fr_zoom_combo = ttk.Combobox(
+            toolbar, width=6, state="readonly",
+            values=["auto", "10", "11", "12", "13", "14", "15", "16", "17"],
+        )
+        self.fr_zoom_combo.set("auto")
+        self.fr_zoom_combo.grid(row=0, column=2, padx=(0, 4))
+        self.fr_zoom_combo.bind(
+            "<<ComboboxSelected>>", lambda _e: self._draw_free_roam_map(force_full=True)
+        )
+        ttk.Button(
+            toolbar, text="Reload map",
+            command=lambda: self._draw_free_roam_map(force_full=True),
+        ).grid(row=0, column=3, padx=(0, 10))
+        tk.Label(toolbar, text="Mapillary token", bg=PANEL, fg=MUTED).grid(
+            row=0, column=4, sticky="w", padx=(0, 4)
+        )
+        self.fr_mapillary_token_entry = ttk.Entry(
+            toolbar, textvariable=self.mapillary_token_var, show="*", width=8,
+        )
+        self.fr_mapillary_token_entry.grid(row=0, column=5, sticky="ew", padx=(0, 4))
+        self.fr_mapillary_token_entry.bind(
+            "<Return>", lambda _e: self._save_mapillary_settings()
+        )
+        ttk.Button(toolbar, text="Save", command=self._save_mapillary_settings).grid(
+            row=0, column=6, padx=(0, 4)
+        )
+        ttk.Button(toolbar, text="Fetch now",
+                   command=self._force_fetch_free_roam_mapillary).grid(
+                       row=0, column=7, padx=(0, 4)
+                   )
+        ttk.Button(toolbar, text="Open image", command=self._open_mapillary_image).grid(
+            row=0, column=8, padx=(0, 4)
+        )
+        tk.Checkbutton(
+            toolbar, text="Auto", variable=self.mapillary_auto_var,
+            bg=PANEL, fg=FG, selectcolor=BG, activebackground=PANEL, activeforeground=FG,
+            command=self._save_mapillary_settings,
+        ).grid(row=0, column=9, padx=(0, 4))
+        tk.Label(toolbar, text="Radius m", bg=PANEL, fg=MUTED).grid(
+            row=0, column=10, sticky="e", padx=(0, 3)
+        )
+        ttk.Spinbox(
+            toolbar, from_=10, to=500, increment=10, width=4,
+            textvariable=self.mapillary_radius_var,
+        ).grid(row=0, column=11, padx=(0, 8))
+
         split = tk.Frame(left, bg=BG)
-        split.grid(row=0, column=0, sticky="nsew")
+        split.grid(row=1, column=0, sticky="nsew")
         split.columnconfigure(0, weight=1, uniform="frsplit")
         split.columnconfigure(1, weight=1, uniform="frsplit")
         split.rowconfigure(0, weight=1)
@@ -1533,32 +1594,8 @@ class DaumApp(tk.Tk):
         right.columnconfigure(0, weight=1)
         right.rowconfigure(0, weight=1)
 
-        # OSM pane (same bar layout as the GPX Split view OSM pane)
-        map_bar = tk.Frame(map_col, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
-        map_bar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
-        map_bar.columnconfigure(7, weight=1)
-        ttk.Button(map_bar, text="Download map section",
-                   command=self._download_free_roam_map).grid(row=0, column=0, padx=(8, 6), pady=8)
-        tk.Label(map_bar, text="Zoom", bg=PANEL, fg=MUTED).grid(row=0, column=1, sticky="w")
-        self.fr_zoom_combo = ttk.Combobox(
-            map_bar, width=6, state="readonly",
-            values=["auto", "10", "11", "12", "13", "14", "15", "16", "17"],
-        )
-        self.fr_zoom_combo.set("auto")
-        self.fr_zoom_combo.grid(row=0, column=2, padx=(4, 10))
-        self.fr_zoom_combo.bind("<<ComboboxSelected>>", lambda _e: self._draw_free_roam_map(force_full=True))
-        ttk.Button(map_bar, text="Reload map",
-                   command=lambda: self._draw_free_roam_map(force_full=True)).grid(
-                       row=0, column=3, padx=(0, 6)
-                   )
-        ttk.Button(map_bar, text="Open cache folder",
-                   command=self._open_map_cache_folder).grid(row=0, column=4, padx=(0, 6))
-        tk.Label(map_bar, text="Cache:", bg=PANEL, fg=MUTED).grid(row=0, column=5, sticky="w")
-        tk.Label(map_bar, textvariable=self.gpx_map_cache_var, bg=PANEL, fg=MUTED,
-                 anchor="w").grid(row=0, column=6, sticky="ew", padx=(4, 8))
-
         map_frame = tk.Frame(map_col, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
-        map_frame.grid(row=1, column=0, sticky="nsew")
+        map_frame.grid(row=0, column=0, sticky="nsew")
         map_frame.columnconfigure(0, weight=1)
         map_frame.rowconfigure(0, weight=1)
         self.fr_map_canvas = tk.Canvas(
@@ -1591,39 +1628,9 @@ class DaumApp(tk.Tk):
             bg=PANEL, fg=MUTED, anchor="w", justify="left", font=("DejaVu Sans", 8),
         ).grid(row=2, column=0, sticky="ew", padx=10, pady=(0, 8))
 
-        # Mapillary pane
-        mly_bar = tk.Frame(right, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
-        mly_bar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
-        mly_bar.columnconfigure(1, weight=1)
-        tk.Label(mly_bar, text="Mapillary token", bg=PANEL, fg=MUTED).grid(
-            row=0, column=0, sticky="w", padx=(8, 6), pady=8
-        )
-        self.fr_mapillary_token_entry = ttk.Entry(
-            mly_bar, textvariable=self.mapillary_token_var, show="*"
-        )
-        self.fr_mapillary_token_entry.grid(row=0, column=1, sticky="ew", padx=(0, 6), pady=8)
-        self.fr_mapillary_token_entry.bind("<Return>", lambda _e: self._save_mapillary_settings())
-        ttk.Button(mly_bar, text="Save", command=self._save_mapillary_settings).grid(
-            row=0, column=2, padx=(0, 6)
-        )
-        ttk.Button(mly_bar, text="Fetch now",
-                   command=self._force_fetch_free_roam_mapillary).grid(
-                       row=0, column=3, padx=(0, 6)
-                   )
-        ttk.Button(mly_bar, text="Open image", command=self._open_mapillary_image).grid(
-            row=0, column=4, padx=(0, 6)
-        )
-        tk.Checkbutton(
-            mly_bar, text="Auto", variable=self.mapillary_auto_var,
-            bg=PANEL, fg=FG, selectcolor=BG, activebackground=PANEL, activeforeground=FG,
-            command=self._save_mapillary_settings,
-        ).grid(row=0, column=5, padx=(0, 6))
-        tk.Label(mly_bar, text="Radius m", bg=PANEL, fg=MUTED).grid(row=0, column=6, sticky="e")
-        ttk.Spinbox(mly_bar, from_=10, to=500, increment=10, width=5,
-                    textvariable=self.mapillary_radius_var).grid(row=0, column=7, padx=(4, 8))
-
+        # Mapillary pane: exactly the same size as the OSM map pane.
         mly_frame = tk.Frame(right, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
-        mly_frame.grid(row=1, column=0, sticky="nsew")
+        mly_frame.grid(row=0, column=0, sticky="nsew")
         mly_frame.columnconfigure(0, weight=1)
         mly_frame.rowconfigure(0, weight=1)
         self.fr_mapillary_image_label = tk.Label(
@@ -1645,7 +1652,7 @@ class DaumApp(tk.Tk):
         # Compact stats panel (same layout as GPX Split view)
         stats = tk.Frame(left, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
         self.fr_stats_frame = stats
-        stats.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+        stats.grid(row=2, column=0, sticky="ew", pady=(10, 0))
         stats.columnconfigure(0, weight=1)
         stats.columnconfigure(1, weight=0)
         tk.Label(stats, text="Route / progress", bg=PANEL, fg=FG,
@@ -2597,21 +2604,47 @@ class DaumApp(tk.Tk):
                                            fill="white", font=("DejaVu Sans", 9),
                                            tags="fr_live")
 
-            # Live position marker (no grade recomputation during drawing)
+        # Current position marker, drawn exactly like the GPX route OSM map.
+        # Before the ride starts it marks the selected starting point; while
+        # riding it follows the live ride position.
+        marker_lat = marker_lon = None
+        marker_label = ""
+        if ride is not None:
             p = ride.position(with_grade=False)
-            x, y = to_canvas(p.lat, p.lon)
+            marker_lat, marker_lon = p.lat, p.lon
+            last_grade = float(getattr(self, "_fr_last_grade_pct", 0.0))
+            marker_label = (f"{ride.traveled_m/1000:.2f} km  {p.ele:.0f} m  "
+                            f"{last_grade:+.1f}%")
+        else:
+            coords = self._free_roam_coords_from_ui() or self.free_roam_center
+            if coords is not None:
+                marker_lat, marker_lon = float(coords[0]), float(coords[1])
+                key = (round(marker_lat, 6), round(marker_lon, 6), len(net.ways))
+                if getattr(self, "_fr_marker_ele_key", None) != key:
+                    ele = 0.0
+                    near = net.nearest_point(marker_lat, marker_lon) if net is not None else None
+                    if near is not None and near[3] <= 300.0:
+                        xyz = net.point_on_way(near[0], near[2])
+                        if xyz is not None:
+                            ele = float(xyz[2])
+                    self._fr_marker_ele = ele
+                    self._fr_marker_ele_key = key
+                else:
+                    ele = float(getattr(self, "_fr_marker_ele", 0.0))
+                marker_label = f"0.00 km  {ele:.0f} m  +0.0%"
+        if marker_lat is not None and marker_lon is not None:
+            x, y = to_canvas(marker_lat, marker_lon)
             canvas.create_line(x - 10, y, x + 10, y, fill=RED, width=2, tags="fr_live")
             canvas.create_line(x, y - 10, x, y + 10, fill=RED, width=2, tags="fr_live")
             canvas.create_oval(x - 7, y - 7, x + 7, y + 7, outline=RED, width=2,
                                tags="fr_live")
             canvas.create_oval(x - 3, y - 3, x + 3, y + 3, fill=RED, outline="white",
                                tags="fr_live")
-            last_grade = float(getattr(self, "_fr_last_grade_pct", 0.0))
-            label = f"{ride.traveled_m/1000:.2f} km  {p.ele:.0f} m  {last_grade:+.1f}%"
-            canvas.create_rectangle(x + 8, y - 20, x + 8 + 8 * len(label), y - 4,
+            canvas.create_rectangle(x + 8, y - 20, x + 8 + 8 * len(marker_label), y - 4,
                                     fill="#111827", outline="", tags="fr_live")
-            canvas.create_text(x + 10, y - 12, text=label, anchor="w", fill="white",
+            canvas.create_text(x + 10, y - 12, text=marker_label, anchor="w", fill="white",
                                font=("DejaVu Sans", 8, "bold"), tags="fr_live")
+        if ride is not None:
             # If the junction left the visible map area, ignore the crossing.
             if self._enforce_free_roam_crossing_visibility():
                 try:
@@ -2890,6 +2923,9 @@ class DaumApp(tk.Tk):
         self._refresh_free_roam_info()
         self._refresh_free_roam_live_values()
         self._draw_free_roam_profile()
+        # If "Center map" is enabled and the start point is more than 10 % off
+        # center in the current view, center on the rider right away.
+        self._maybe_center_free_roam_on_position(ride.position(with_grade=False))
         self._draw_free_roam_map(force_full=True)
         self._maybe_update_mapillary(pane="free_roam", force=True)
         self._maybe_schedule_free_roam_prefetch(400)
