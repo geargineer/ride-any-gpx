@@ -8,8 +8,10 @@ from typing import Any, Dict
 
 from .resistance import (
     DEFAULT_FORMULA,
+    DEFAULT_GRADE_WINDOW_M,
     DEFAULT_GEAR_ROLLOUTS_M,
     DEFAULT_START_GEAR,
+    MIN_GRADE_WINDOW_M,
 )
 
 
@@ -37,6 +39,7 @@ DEFAULTS: Dict[str, Any] = {
         "gear_start": DEFAULT_START_GEAR,
         "gear_current": DEFAULT_START_GEAR,
         "virtual_cadence_rpm": 90,
+        "grade_window_m": DEFAULT_GRADE_WINDOW_M,
     },
     "gpx_dialog": {
         "width": 920,
@@ -67,6 +70,10 @@ DEFAULTS: Dict[str, Any] = {
 }
 
 
+# Previous default formula; migrate stored configs that were never customized.
+LEGACY_DEFAULT_FORMULA = "m * 9.81 * v * p + 50 + m * v * v * 0.001"
+
+
 def _deep_merge(default: Dict[str, Any], data: Dict[str, Any]) -> Dict[str, Any]:
     out = dict(default)
     for k, v in data.items():
@@ -86,7 +93,19 @@ def load_settings() -> Dict[str, Any]:
             data = {}
     except Exception:
         data = {}
-    return _deep_merge(DEFAULTS, data)
+    settings = _deep_merge(DEFAULTS, data)
+    alt = settings.get("altitude_resistance")
+    if isinstance(alt, dict):
+        if str(alt.get("formula", "")).strip() == LEGACY_DEFAULT_FORMULA:
+            alt["formula"] = DEFAULT_FORMULA
+        # Very short windows (<100 m) amplify DEM noise; migrate legacy 0/20 m
+        # values to the new default while keeping explicit larger user values.
+        try:
+            if int(alt.get("grade_window_m", DEFAULT_GRADE_WINDOW_M)) < MIN_GRADE_WINDOW_M:
+                alt["grade_window_m"] = DEFAULT_GRADE_WINDOW_M
+        except (TypeError, ValueError):
+            alt["grade_window_m"] = DEFAULT_GRADE_WINDOW_M
+    return settings
 
 
 def save_settings(settings: Dict[str, Any]) -> None:

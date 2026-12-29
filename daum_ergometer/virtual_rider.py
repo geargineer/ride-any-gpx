@@ -22,12 +22,16 @@ from typing import Any, Optional
 from .protocol import RunData
 from .resistance import (
     DEFAULT_FORMULA,
+    DEFAULT_GRADE_WINDOW_M,
     DEFAULT_GEAR_ROLLOUTS_M,
     DEFAULT_START_GEAR,
+    MAX_GRADE_WINDOW_M,
     MAX_RESISTANCE_WATTS,
+    MIN_GRADE_WINDOW_M,
     MIN_RESISTANCE_WATTS,
     FormulaError,
     evaluate_compiled_formula,
+    lowpass_speed,
     speed_from_gear,
     validate_formula,
 )
@@ -102,6 +106,8 @@ class VirtualRiderWorker(threading.Thread):
         self._formula_code = None
         self._min_watts = float(MIN_RESISTANCE_WATTS)
         self._max_watts = float(MAX_RESISTANCE_WATTS)
+        self._grade_window_m = float(DEFAULT_GRADE_WINDOW_M)
+        self._filtered_speed_kmh: Optional[float] = None
         self._riding = False
         self._paused = False
         self._distance_km = 0.0
@@ -171,6 +177,7 @@ class VirtualRiderWorker(threading.Thread):
             self._apply_ride_params(params)
             self._riding = True
             self._paused = False
+            self._filtered_speed_kmh = None
             self._distance_km = 0.0
             self._time_s = 0.0
             self._energy_kj = 0.0
@@ -183,21 +190,25 @@ class VirtualRiderWorker(threading.Thread):
             if len(args) > 1:
                 self._reverse = bool(args[1])
             # Rebase synthetic distance so GUI progress starts from this point.
+            self._filtered_speed_kmh = None
             self._distance_km = 0.0
             self._time_s = 0.0
             self._energy_kj = 0.0
             self._last_tick = time.monotonic()
         elif name == "pause_ride":
             self._paused = True
+            self._filtered_speed_kmh = None
             self._last_tick = time.monotonic()
         elif name == "resume_ride":
             self._paused = False
+            self._filtered_speed_kmh = None
             self._last_tick = time.monotonic()
         elif name == "set_ride_params":
             self._apply_ride_params(args[0] if args and isinstance(args[0], dict) else {})
         elif name == "stop_ride":
             self._riding = False
             self._paused = False
+            self._filtered_speed_kmh = None
         elif name == "ping":
             self._emit("ping", True)
         else:
@@ -227,6 +238,10 @@ class VirtualRiderWorker(threading.Thread):
             self._min_watts = max(25.0, float(params["min_watts"]))
         if "max_watts" in params:
             self._max_watts = max(self._min_watts, float(params["max_watts"]))
+        if "grade_window_m" in params:
+            self._grade_window_m = max(MIN_GRADE_WINDOW_M, min(
+                MAX_GRADE_WINDOW_M, float(params["grade_window_m"])
+            ))
         if "formula" in params:
             self._formula = str(params["formula"] or "").strip() or DEFAULT_FORMULA
             try:
@@ -260,12 +275,21 @@ class VirtualRiderWorker(threading.Thread):
         speed_kmh = 0.0
         cadence = 0.0
         if pedaling:
-            point = self._route.point_at_distance(self._route_m)
-            grade = float(getattr(point, "grade_pct", 0.0)) if point else 0.0
+            grade_fn = getattr(self._route, "grade_at_distance", None)
+            if callable(grade_fn):
+                grade = float(grade_fn(self._route_m, self._grade_window_m))
+            else:
+                point = self._route.point_at_distance(self._route_m)
+                grade = float(getattr(point, "grade_pct", 0.0)) if point else 0.0
             if self._reverse:
                 grade = -grade
             cadence = self._cadence_rpm
-            speed_kmh = speed_from_gear(self._rollout_m, cadence)
+            raw_speed = speed_from_gear(self._rollout_m, cadence)
+            speed_kmh = (
+                raw_speed if self._filtered_speed_kmh is None
+                else lowpass_speed(self._filtered_speed_kmh, raw_speed, dt)
+            )
+            self._filtered_speed_kmh = speed_kmh
             power_w = self._power_for_grade(grade, speed_kmh)
             traveled_km = speed_kmh * dt / 3600.0
             self._distance_km += traveled_km

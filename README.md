@@ -24,7 +24,8 @@ tested without a bike.
   - Import a `.gpx` track/route and use altitude/grade as the training base.
   - Resistance is adjusted automatically from a configurable **formula** using
     rider weight `m`, speed `v` (m/s) and slope `p` (%), clamped to 25–800 W and
-    rounded to 5 W; the default is `m * 9.81 * v * p + 50 + m * v * v * 0.001`.
+    rounded to 5 W; the default models climbing, rolling and aerodynamic drag:
+    `m * 9.81 * v * (p/100) + m * 9.81 * 0.003 * v + 0.5 * 1.225 * 0.32 * v * v * v`.
   - Live route/profile tab shows the altitude curve and the current position.
   - OSM map tab (OpenTopoMap style) visualizes the GPX route and live position.
   - Download/cache map tiles for the loaded GPX section for offline use.
@@ -276,7 +277,9 @@ current step's target.
     the selected gear's unfolding and current cadence:
     `speed_kmh = rollout_m * cadence_rpm * 0.06`, `v = speed_kmh / 3.6`),
     `p` = current slope/grade in percent (use `p/100` in the formula if a grade
-    fraction is needed). Default: `m * 9.81 * v * p + 50 + m * v * v * 0.001`.
+    fraction is needed). Default (gravity `p/100`, rolling resistance 0.003,
+    air density 1.225 kg/m³, drag area 0.32 m²):
+    `m * 9.81 * v * (p/100) + m * 9.81 * 0.003 * v + 0.5 * 1.225 * 0.32 * v * v * v`.
     Arithmetic expressions with `m`, `v`, `p`, `pi`, `e` and common math
     functions (`abs`, `min`, `max`, `sqrt`, `sin`, `cos`, `tan`, `exp`, `log`,
     `log10`, `pow`, `round`) are supported; arbitrary Python code is rejected.
@@ -291,9 +294,23 @@ current step's target.
     shows the current gear prominently between extra-tall **Gear - / Gear +**
     buttons (the loaded-route status line is omitted there since the route
     details are shown in the bottom panel).
+    Keyboard shortcuts: **W** or **Up** shifts one gear up, **S** or **Down**
+    shifts one gear down (disabled while typing in input fields or lists).
   - **Fixed cadence for virtual rider (rpm)** sets the constant cadence used by
     the virtual rider to derive speed from the selected gear.
+  - **Grade averaging interval (m, Gaussian weighted)** defaults to **500 m**
+    (range 100–3000 m): a Gaussian-weighted line is fitted to the elevation
+    profile over that distance (tapered smoothly to zero at the window edges)
+    before the resulting grade enters the formula. Sampling on a uniform distance
+    grid makes this independent of GPX point density and strongly suppresses DEM
+    elevation spikes, preventing resistance jumps on steady ascents. Changes
+    apply immediately while riding and are saved with **Save locally**.
 - Start route: the app takes ERG control (program 0) and updates target watts as the route progresses.
+  In route mode the **POWER** readout shows the resistance calculated and sent
+  to the ergometer, and **SPEED** shows the speed computed from cadence and the
+  selected gear (not the cockpit's own speed value). Both are low-pass filtered
+  (`-20 dB` after 3 s, time constant ≈ 1.30 s), so a gear shift ramps `v` and
+  resistance smoothly instead of jumping.
 - **Altitude profile tab:** shows elevation over distance and the live position marker.
 - **OSM map tab:** shows the GPX route on OpenTopoMap-style OSM tiles and a live position marker.
   - Use **Download map section** to cache tiles for the current visible map area (pan/zoom aware).

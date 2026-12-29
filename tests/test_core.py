@@ -5,8 +5,10 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 import os
 import queue
+import random
 import shutil
 import subprocess
 import tempfile
@@ -23,7 +25,13 @@ from daum_ergometer.protocol import (
 )
 from daum_ergometer.recorder import CSV_COLUMNS, TrainingRecorder
 from daum_ergometer.workouts import Workout, WorkoutStep, builtin_workouts
-from daum_ergometer.gpx import enrich_route_elevation, load_gpx, watts_for_grade
+from daum_ergometer.gpx import (
+    GpxPoint,
+    enrich_route_elevation,
+    gaussian_grade_pct,
+    load_gpx,
+    watts_for_grade,
+)
 from daum_ergometer.osm_map import bounds_for_points, choose_zoom, tiles_for_bounds, bounds_for_canvas_view, is_off_center, latlon_to_pixel
 from daum_ergometer.virtual_rider import VirtualRiderWorker, speed_for_power
 from daum_ergometer.mapillary import (
@@ -31,7 +39,8 @@ from daum_ergometer.mapillary import (
     fetch_best_image,
     jpeg_to_tk_compatible_bytes,
 )
-from daum_ergometer.settings import DEFAULTS
+from daum_ergometer.settings import DEFAULTS, LEGACY_DEFAULT_FORMULA, load_settings
+from daum_ergometer.resistance import SPEED_LOWPASS_TAU_S, lowpass_speed
 from daum_ergometer.ip_radio import (
     RegionInfo,
     Station,
@@ -49,6 +58,7 @@ from daum_ergometer.webcam import (
 )
 from daum_ergometer.resistance import (
     DEFAULT_FORMULA,
+    DEFAULT_GRADE_WINDOW_M,
     DEFAULT_GEAR_ROLLOUTS_M,
     DEFAULT_START_GEAR,
     GEAR_COUNT,
@@ -63,7 +73,11 @@ from daum_ergometer.resistance import (
 
 class ResistanceTests(unittest.TestCase):
     def test_defaults(self) -> None:
-        self.assertEqual(DEFAULT_FORMULA, "m * 9.81 * v * p + 50 + m * v * v * 0.001")
+        self.assertEqual(
+            DEFAULT_FORMULA,
+            "m * 9.81 * v * (p/100) + m * 9.81 * 0.003 * v "
+            "+ 0.5 * 1.225 * 0.32 * v * v * v",
+        )
         self.assertEqual(len(DEFAULT_GEAR_ROLLOUTS_M), GEAR_COUNT)
         self.assertTrue(1 <= DEFAULT_START_GEAR <= GEAR_COUNT)
 
@@ -80,11 +94,44 @@ class ResistanceTests(unittest.TestCase):
         self.assertEqual(evaluate_formula("v", 75, 18, 0), 25)
 
     def test_default_formula_evaluation_and_clamping(self) -> None:
-        # m=75 kg, 20 km/h = 5.556 m/s, p=0 % -> 50 + 75 * 5.556^2 * 0.001 = 52.3 W
-        self.assertEqual(evaluate_formula(DEFAULT_FORMULA, 75, 20, 0), 50)
+        # m=75 kg, 20 km/h = 5.556 m/s, p=0 % -> rolling 12.26 W + aero 33.61 W
+        self.assertEqual(evaluate_formula(DEFAULT_FORMULA, 75, 20, 0), 45)
+        # 3 % grade adds 122.6 W of climbing power -> 170 W (no longer saturates).
+        self.assertEqual(evaluate_formula(DEFAULT_FORMULA, 75, 20, 3, 25, 350), 170)
         # Clamped to configured min/max, never 0, rounded to 5 W steps.
-        self.assertEqual(evaluate_formula(DEFAULT_FORMULA, 75, 20, 3, 25, 350), 350)
+        self.assertEqual(evaluate_formula(DEFAULT_FORMULA, 75, 20, 30, 25, 350), 350)
         self.assertEqual(evaluate_formula("50 - m * v", 75, 20, 0, 25, 350), 25)
+
+    def test_legacy_default_formula_is_migrated(self) -> None:
+        with patch("daum_ergometer.settings.config_path", return_value="/no/such/settings.json"):
+            self.assertEqual(load_settings()["altitude_resistance"]["formula"], DEFAULT_FORMULA)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "settings.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"altitude_resistance": {"formula": LEGACY_DEFAULT_FORMULA}}, fh)
+            with patch("daum_ergometer.settings.config_path", return_value=path):
+                self.assertEqual(load_settings()["altitude_resistance"]["formula"], DEFAULT_FORMULA)
+            custom = "m * 5"
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"altitude_resistance": {"formula": custom}}, fh)
+            with patch("daum_ergometer.settings.config_path", return_value=path):
+                self.assertEqual(load_settings()["altitude_resistance"]["formula"], custom)
+
+    def test_legacy_short_grade_window_is_migrated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "settings.json")
+            for legacy in (0, 20):
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump({"altitude_resistance": {"grade_window_m": legacy}}, fh)
+                with patch("daum_ergometer.settings.config_path", return_value=path):
+                    self.assertEqual(
+                        load_settings()["altitude_resistance"]["grade_window_m"],
+                        DEFAULT_GRADE_WINDOW_M,
+                    )
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"altitude_resistance": {"grade_window_m": 750}}, fh)
+            with patch("daum_ergometer.settings.config_path", return_value=path):
+                self.assertEqual(load_settings()["altitude_resistance"]["grade_window_m"], 750)
 
     def test_custom_formula_and_compiled_cache(self) -> None:
         expr = "m * 9.81 * v * (p / 100) + 50 + 0.5 * v * v"
@@ -277,21 +324,60 @@ class VirtualRiderTests(unittest.TestCase):
         # 19.44 km/h = 5.4 m/s -> 50 + 5.4 * 2 = 60.8 W -> 60 W
         self.assertEqual(data.power_w, 60.0)
 
-        # Shifting to a bigger gear increases speed and (via the formula) power.
+        # Shifting to a bigger gear increases speed smoothly (low-pass), so
+        # there is no non-physical jump in v or power on the shift frame.
         worker._execute("set_ride_params", {
             "rollout_m": 7.1, "gear": 9, "cadence_rpm": 80,
         })
         shifted = worker._make_data()
         self.assertEqual(shifted.gear, 9)
         self.assertAlmostEqual(shifted.cadence_rpm, 80.0)
-        self.assertAlmostEqual(shifted.speed_kmh, 34.08, places=2)
-        # 34.08 km/h = 9.467 m/s -> 50 + 9.467 * 2 = 68.9 W -> 70 W
-        self.assertEqual(shifted.power_w, 70.0)
+        self.assertAlmostEqual(shifted.speed_kmh, 19.44, places=1)
+        # -20 dB after 3 s: 90% of the 19.44 -> 34.08 km/h step is covered.
+        for _ in range(3):
+            worker._last_tick -= 1.0
+            settled = worker._make_data()
+        self.assertAlmostEqual(settled.speed_kmh, 19.44 + 0.9 * (34.08 - 19.44), places=1)
+        # ~32.6 km/h = 9.06 m/s -> 50 + 9.06 * 2 = 68.1 W -> 70 W
+        self.assertEqual(settled.power_w, 70.0)
 
         # Refreshing the formula takes effect immediately.
         worker._execute("set_ride_params", {"formula": "m * v"})
         refreshed = worker._make_data()
         self.assertEqual(refreshed.power_w, 350.0)  # clamped to max_watts
+
+    def test_grade_and_gaussian_window_drive_virtual_power(self) -> None:
+        # ~2 km route: 5% climb for 1 km, short 10 m bump at 1 km, 5% descent.
+        xml = ['<gpx version="1.1"><trk><name>Climb</name><trkseg>']
+        for i in range(101):
+            lat = 47.0 + i * 0.00018
+            base = 100.0 + (i if i <= 50 else 100 - i)
+            bump = 5.0 if i in (49, 51) else (10.0 if i == 50 else 0.0)
+            xml.append(
+                f'<trkpt lat="{lat}" lon="8.0"><ele>{base + bump:.1f}</ele></trkpt>'
+            )
+        xml.append('</trkseg></trk></gpx>')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "climb.gpx")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("".join(xml))
+            route = load_gpx(path)
+        params = {
+            "power_w": 180, "weight_kg": 75, "age": 35, "person": 0,
+            "cadence_rpm": 90, "rollout_m": 3.6, "gear": 5,
+            "formula": "m * 9.81 * v * (p/100) + 50 + m * v * v * 0.001",
+        }
+        powers = {}
+        for window in (100, 300, 1000):
+            worker = VirtualRiderWorker(queue.Queue(), poll_interval=0.1)
+            worker._execute("start_ride", route, 900.0, False,
+                            dict(params, grade_window_m=window))
+            powers[window] = worker._make_data().power_w
+        # Applied live via set_ride_params (as _on_grade_window_changed does).
+        worker._execute("set_ride_params", {"grade_window_m": 1000})
+        worker._route_m = 900.0
+        self.assertEqual(worker._make_data().power_w, powers[1000])
+        self.assertEqual(len(set(powers.values())), 3)
 
 
 
@@ -524,6 +610,7 @@ class GpxTests(unittest.TestCase):
         self.assertEqual(DEFAULTS["altitude_resistance"]["formula"], DEFAULT_FORMULA)
         self.assertEqual(len(DEFAULTS["altitude_resistance"]["gear_rollouts_m"]), GEAR_COUNT)
         self.assertEqual(DEFAULTS["altitude_resistance"]["virtual_cadence_rpm"], 90)
+        self.assertEqual(DEFAULTS["altitude_resistance"]["grade_window_m"], 500.0)
 
     def test_missing_elevation_is_added(self) -> None:
         gpx = """<?xml version="1.0"?>
@@ -723,6 +810,91 @@ class MapillaryTests(unittest.TestCase):
         out, how = jpeg_to_tk_compatible_bytes(jpeg)
         self.assertIsNotNone(out, how)
         self.assertTrue(out.startswith((b"\x89PNG", b"P6\n")), out[:8])
+
+
+class GaussianGradeTests(unittest.TestCase):
+    @staticmethod
+    def _points(elevations, step_m=20.0):
+        return [
+            GpxPoint(lat=47.0, lon=8.0 + i * step_m / 70000.0,
+                     ele=ele, distance_m=i * step_m)
+            for i, ele in enumerate(elevations)
+        ]
+
+    def test_constant_slope_is_preserved(self) -> None:
+        # 5% grade over 1 km (20 m steps -> 1 m rise per step)
+        pts = self._points([100.0 + i * 1.0 for i in range(51)])
+        self.assertAlmostEqual(gaussian_grade_pct(pts, 500.0, 300.0), 5.0, places=2)
+        # With averaging disabled the local grade is also ~5%
+        self.assertAlmostEqual(gaussian_grade_pct(pts, 500.0, 0.0), 5.0, places=1)
+
+    def test_short_spike_is_smoothed_by_300m_window(self) -> None:
+        # 3% steady climb with a short 10 m elevation artefact around 500 m
+        pts = self._points([
+            100.0 + i * 0.6 + (10.0 if i in (25, 26) else 0.0) for i in range(51)
+        ])
+        local = gaussian_grade_pct(pts, 500.0, 0.0)
+        smoothed = gaussian_grade_pct(pts, 500.0, 300.0)
+        self.assertGreater(local, 15.0)
+        self.assertLess(smoothed, local)
+        self.assertGreater(smoothed, 2.0)
+        # Gaussian weighting makes the result vary smoothly across positions
+        grades = [gaussian_grade_pct(pts, d, 300.0) for d in range(380, 621, 20)]
+        steps = [abs(b - a) for a, b in zip(grades, grades[1:])]
+        self.assertLess(max(steps), 2.0)
+
+    def test_empty_and_single_point(self) -> None:
+        self.assertEqual(gaussian_grade_pct([], 0.0), 0.0)
+        self.assertEqual(gaussian_grade_pct(self._points([100.0]), 0.0), 0.0)
+
+    def test_noisy_irregular_track_gives_stable_power(self) -> None:
+        # Reproduces a DEM-noisy 1.5% climb with GPX point spacing varying
+        # from 1 m to 200 m.  Averaging raw segment slopes at a short window
+        # made power jump between ~50 W and ~300 W at constant speed.
+        rng = random.Random(7)
+        distances = [0.0]
+        while distances[-1] < 6000.0:
+            distances.append(distances[-1] + rng.choice([2.0, 10.0, 25.0, 80.0, 200.0]))
+        points = []
+        for d in distances:
+            noise = rng.uniform(-1.5, 1.5)
+            if 2900.0 <= d <= 2950.0:
+                noise += 9.0  # short DEM artefact
+            points.append(GpxPoint(
+                lat=47.0, lon=8.0 + d / 70000.0,
+                ele=100.0 + 0.015 * d + noise, distance_m=d,
+            ))
+        def powers_for(window):
+            return [
+                evaluate_formula(
+                    DEFAULT_FORMULA, 75, 23,
+                    gaussian_grade_pct(points, float(d), window),
+                )
+                for d in range(500, 5500, 25)
+            ]
+
+        short = powers_for(100)
+        smoothed = powers_for(DEFAULT_GRADE_WINDOW_M)
+        self.assertLess(max(smoothed) - min(smoothed), 90)
+        self.assertLess(max(smoothed) - min(smoothed), (max(short) - min(short)) / 2)
+        self.assertGreater(min(smoothed), 90)
+        self.assertLess(max(smoothed), 180)
+
+
+class SpeedLowpassTests(unittest.TestCase):
+    def test_20db_dampening_after_3_seconds(self) -> None:
+        self.assertAlmostEqual(SPEED_LOWPASS_TAU_S, 3.0 / math.log(10))
+        start, end = 19.44, 34.08
+        value = start
+        # Simulate 0.5 s frames for 3 seconds.
+        for _ in range(6):
+            value = lowpass_speed(value, end, 0.5)
+        remaining = (end - value) / (end - start)
+        self.assertAlmostEqual(remaining, 0.1, places=6)
+        self.assertAlmostEqual(20 * math.log10(remaining), -20.0, places=5)
+
+    def test_zero_dt_snaps_to_target(self) -> None:
+        self.assertEqual(lowpass_speed(10.0, 25.0, 0.0), 25.0)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ The user can enter a formula using ``m`` (rider mass in kg), ``v`` (current
 speed in **m/s**, converted internally from the km/h speed derived from the
 selected gear and cadence) and ``p`` (current slope/grade in percent), e.g.::
 
-    m * 9.81 * v * p + 50 + m * v * v * 0.001
+    m * 9.81 * v * (p/100) + m * 9.81 * 0.003 * v + 0.5 * 1.225 * 0.32 * v * v * v
 
 Only a small arithmetic subset of Python expressions is allowed; no attribute
 access, imports, lambdas or arbitrary built-ins. Results are clamped to a safe
@@ -17,7 +17,10 @@ import ast
 import math
 from typing import Any
 
-DEFAULT_FORMULA = "m * 9.81 * v * p + 50 + m * v * v * 0.001"
+DEFAULT_FORMULA = (
+    "m * 9.81 * v * (p/100) + m * 9.81 * 0.003 * v "
+    "+ 0.5 * 1.225 * 0.32 * v * v * v"
+)
 
 # Unfolding / rollout in metres per crank revolution for gears 1..10.
 DEFAULT_GEAR_ROLLOUTS_M: tuple[float, ...] = (
@@ -25,6 +28,33 @@ DEFAULT_GEAR_ROLLOUTS_M: tuple[float, ...] = (
 )
 DEFAULT_START_GEAR = 5
 GEAR_COUNT = 10
+
+# Distance window (metres) for Gaussian-weighted grade averaging along a GPX
+# route.  Averaging grade over a longer stretch prevents resistance jumps on
+# short/noisy elevation artefacts or gear shifts.
+DEFAULT_GRADE_WINDOW_M = 500.0
+MIN_GRADE_WINDOW_M = 100.0
+MAX_GRADE_WINDOW_M = 3000.0
+
+# First-order low-pass on speed v so a gear shift ramps smoothly instead of
+# jumping in power.  -20 dB after 3 s means only 10% of the step remains after
+# 3 s: exp(-3 / tau) = 0.1  ->  tau = 3 / ln(10) ~= 1.30 s.
+SPEED_LOWPASS_SETTLE_S = 3.0
+SPEED_LOWPASS_TAU_S = SPEED_LOWPASS_SETTLE_S / math.log(10.0)
+
+
+def lowpass_speed(current: float, target: float, dt: float,
+                  tau: float = SPEED_LOWPASS_TAU_S) -> float:
+    """First-order low-pass filter for speed in km/h.
+
+    ``dt`` is the elapsed time in seconds since ``current`` was computed.
+    With the default ``tau`` the filter covers 90% of a step in 3 s
+    (-20 dB remaining error).
+    """
+    if dt <= 0.0 or tau <= 0.0:
+        return float(target)
+    alpha = 1.0 - math.exp(-dt / tau)
+    return float(current) + alpha * (float(target) - float(current))
 
 # Safe resistance envelope (never 0 W, and within the cockpit's 5 W steps).
 MIN_RESISTANCE_WATTS = 25

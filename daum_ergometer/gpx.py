@@ -9,7 +9,9 @@ import math
 import os
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List, Optional, Sequence
+
+from .resistance import DEFAULT_GRADE_WINDOW_M
 
 
 def _local_name(tag: str) -> str:
@@ -122,6 +124,12 @@ class GpxRoute:
             grade_pct=a.grade_pct + (b.grade_pct - a.grade_pct) * t,
         )
 
+    def grade_at_distance(
+        self, distance_m: float, window_m: float = DEFAULT_GRADE_WINDOW_M
+    ) -> float:
+        """Gaussian-weighted average grade (in %) around ``distance_m``."""
+        return gaussian_grade_pct(self.points, distance_m, window_m)
+
     def progress(self, distance_m: float) -> float:
         total = self.total_distance_m
         if total <= 0:
@@ -176,6 +184,89 @@ def _compute_geometry(points: List[GpxPoint]) -> None:
         if span > 1.0:
             p.grade_pct = (b.ele - a.ele) / span * 100.0
         p.grade_pct = max(-30.0, min(30.0, p.grade_pct))
+
+
+def _ele_at_distance(points: Sequence[GpxPoint], distance_m: float) -> float:
+    """Interpolated elevation at ``distance_m`` along a list of route points."""
+    if not points:
+        return 0.0
+    if distance_m <= points[0].distance_m:
+        return points[0].ele
+    if distance_m >= points[-1].distance_m:
+        return points[-1].ele
+    lo, hi = 0, len(points) - 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if points[mid].distance_m < distance_m:
+            lo = mid + 1
+        else:
+            hi = mid
+    idx = max(1, lo)
+    a, b = points[idx - 1], points[idx]
+    span = b.distance_m - a.distance_m
+    if span <= 0:
+        return b.ele
+    t = (distance_m - a.distance_m) / span
+    return a.ele + (b.ele - a.ele) * t
+
+
+def gaussian_grade_pct(
+    points: Sequence[GpxPoint],
+    distance_m: float,
+    window_m: float = DEFAULT_GRADE_WINDOW_M,
+) -> float:
+    """Gaussian-weighted least-squares grade around ``distance_m``.
+
+    The elevation profile is resampled onto a uniform distance grid inside
+    ``±window_m / 2`` and a Gaussian-weighted straight line is fitted to it
+    (with a smooth taper to zero at the window edges).  Compared with averaging
+    raw segment slopes, this is independent of GPX point density, continuous as
+    the rider moves, and strongly suppresses DEM spikes / terrain noise that
+    would otherwise make resistance power jump.  With ``window_m <= 0`` the
+    local grade over ±25 m is returned.
+    """
+    if not points:
+        return 0.0
+    window = max(0.0, float(window_m))
+    if window <= 0.0:
+        step = 25.0
+        e0 = _ele_at_distance(points, distance_m - step)
+        e1 = _ele_at_distance(points, distance_m + step)
+        grade = (e1 - e0) / (2.0 * step) * 100.0
+        return max(-30.0, min(30.0, grade))
+
+    half = max(1.0, window / 2.0)
+    sigma = max(1.0, half / 2.0)
+    lo = max(points[0].distance_m, distance_m - half)
+    hi = min(points[-1].distance_m, distance_m + half)
+    span = hi - lo
+    if span <= 1.0:
+        return 0.0
+
+    # Uniform grid eliminates density bias from GPX files whose point spacing
+    # varies from sub-metre to several hundred metres.
+    grid_target = max(5.0, min(20.0, half / 5.0))
+    n = max(2, int(math.ceil(span / grid_target)))
+    step = span / n
+    xs = [lo + i * step for i in range(n + 1)]
+    ys = [_ele_at_distance(points, x) for x in xs]
+    ws = []
+    for x in xs:
+        t = (x - distance_m) / half
+        if abs(t) >= 1.0:
+            ws.append(0.0)
+        else:
+            ws.append(math.exp(-0.5 * ((t * half) / sigma) ** 2) * (1.0 - t * t))
+    sw = sum(ws)
+    if sw <= 1e-12:
+        return 0.0
+    x_mean = sum(w * x for w, x in zip(ws, xs)) / sw
+    y_mean = sum(w * y for w, y in zip(ws, ys)) / sw
+    sxx = sum(w * (x - x_mean) ** 2 for w, x in zip(ws, xs))
+    if sxx <= 1e-9:
+        return 0.0
+    sxy = sum(w * (x - x_mean) * (y - y_mean) for w, x, y in zip(ws, xs, ys))
+    return max(-30.0, min(30.0, sxy / sxx * 100.0))
 
 
 def load_gpx(path: str) -> GpxRoute:

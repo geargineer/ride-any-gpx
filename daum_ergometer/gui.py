@@ -62,13 +62,17 @@ from .ip_radio import (
 from .webcam import Webcam, fetch_image, nearest_webcam, scale_ratio
 from .resistance import (
     DEFAULT_FORMULA,
+    DEFAULT_GRADE_WINDOW_M,
     DEFAULT_GEAR_ROLLOUTS_M,
     DEFAULT_START_GEAR,
     GEAR_COUNT,
+    MAX_GRADE_WINDOW_M,
     MAX_RESISTANCE_WATTS,
+    MIN_GRADE_WINDOW_M,
     MIN_RESISTANCE_WATTS,
     FormulaError,
     evaluate_compiled_formula,
+    lowpass_speed,
     speed_from_gear,
     speed_kmh_to_ms,
     validate_formula,
@@ -214,6 +218,8 @@ class DaumApp(tk.Tk):
         self.gpx_distance_m = 0.0
         self.gpx_last_applied_watts: Optional[int] = None
         self.gpx_last_apply_time = 0.0
+        self._filtered_speed_kmh: Optional[float] = None
+        self._speed_filter_time: Optional[float] = None
         self._map_view: Optional[dict[str, float]] = None
         self.virtual_mode = False
         self.virtual_ride_active = False
@@ -230,6 +236,7 @@ class DaumApp(tk.Tk):
         self._build_variables()
         self._build_style()
         self._build_ui()
+        self.bind("<KeyPress>", self._on_gear_shortcut)
         self._refresh_ports()
 
         self.after(50, self._poll_events)
@@ -310,6 +317,7 @@ class DaumApp(tk.Tk):
         self.gear_live_var = tk.StringVar(value="Gear --  v 0.0 km/h")
         self.gear_badge_var = tk.StringVar(value=f"GEAR {DEFAULT_START_GEAR}")
         self.virtual_cadence_var = tk.IntVar(value=90)
+        self.grade_window_var = tk.IntVar(value=int(DEFAULT_GRADE_WINDOW_M))
         self._formula_compiled_expr: Optional[str] = None
         self._formula_code = None
         self._formula_status_key = None
@@ -480,6 +488,13 @@ class DaumApp(tk.Tk):
             self.virtual_cadence_var.set(max(0, min(180, int(cfg.get("virtual_cadence_rpm", 90)))))
         except (TypeError, ValueError):
             self.virtual_cadence_var.set(90)
+        try:
+            self.grade_window_var.set(max(MIN_GRADE_WINDOW_M, min(
+                MAX_GRADE_WINDOW_M,
+                int(cfg.get("grade_window_m", DEFAULT_GRADE_WINDOW_M)),
+            )))
+        except (TypeError, ValueError):
+            self.grade_window_var.set(int(DEFAULT_GRADE_WINDOW_M))
 
     def _collect_altitude_settings(self) -> dict:
         rollouts = []
@@ -497,6 +512,7 @@ class DaumApp(tk.Tk):
             "gear_start": start,
             "gear_current": current,
             "virtual_cadence_rpm": max(0, min(180, self._get_int(self.virtual_cadence_var, 90))),
+            "grade_window_m": self._grade_window_m(),
         }
 
     def _map_refresh_hz(self) -> int:
@@ -1619,6 +1635,16 @@ class DaumApp(tk.Tk):
         cad_spin.bind("<Return>", lambda _e: self._on_virtual_cadence_changed())
         cad_spin.bind("<FocusOut>", lambda _e: self._on_virtual_cadence_changed())
 
+        grade_spin = ttk.Spinbox(
+            sec, from_=int(MIN_GRADE_WINDOW_M), to=int(MAX_GRADE_WINDOW_M),
+            increment=50, width=8,
+            textvariable=self.grade_window_var,
+            command=self._on_grade_window_changed,
+        )
+        self._form_row(sec, 6, "Grade averaging interval (m, Gaussian weighted)", grade_spin)
+        grade_spin.bind("<Return>", lambda _e: self._on_grade_window_changed())
+        grade_spin.bind("<FocusOut>", lambda _e: self._on_grade_window_changed())
+
         # Ten gears: unfolding (rollout) in metres + radio for starting gear.
         gear_frame = tk.Frame(sec, bg=PANEL)
         gear_frame.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(4, 0))
@@ -1674,12 +1700,15 @@ class DaumApp(tk.Tk):
                 "v (m/s) and p = current slope (%). Result is clamped to "
                 "25..800 W and rounded to 5 W. The virtual rider uses the "
                 "fixed cadence; shifting gears changes its speed and "
-                "resistance power. Global for all person slots; 'Save locally' "
+                "resistance power. Grade is Gaussian-averaged over the configured "
+                "interval and speed is low-passed (-20 dB in 3 s) to smooth "
+                "ascent and gear-shift power. Shortcuts: W / Up = Gear +, "
+                "S / Down = Gear -. Global for all person slots; 'Save locally' "
                 "keeps all values."
             ),
             bg=PANEL, fg=MUTED, wraplength=1200, justify="left",
             font=("DejaVu Sans", 8),
-        ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         note = tk.Frame(right, bg=BG)
         note.pack(fill="x", pady=(0, 10))
@@ -2140,6 +2169,10 @@ class DaumApp(tk.Tk):
     def _handle_data(self, data: RunData) -> None:
         self.last_data = data
         self.last_data_time = time.monotonic()
+        # Update route position and (in virtual mode) the live calculated
+        # resistance before refreshing the tiles/readouts and recorder.
+        if self.gpx_running and not self.gpx_paused:
+            self._update_gpx_from_data(data)
         self._update_tiles(data)
         self._refresh_gpx_live_values()
         # Chart timestamps are wall-clock values so the x-axis labels are
@@ -2165,9 +2198,6 @@ class DaumApp(tk.Tk):
                 self._update_record_stats()
         elif self.auto_record_var.get() and (data.pedaling or self.workout_running or self.gpx_running):
             self._start_recording(auto=True, workout_name=self._active_session_name())
-
-        if self.gpx_running and not self.gpx_paused:
-            self._update_gpx_from_data(data)
 
     def _update_tiles(self, data: RunData) -> None:
         self.tile_power.set(f"{data.power_w:.0f}")
@@ -2381,7 +2411,8 @@ class DaumApp(tk.Tk):
         self._log(
             f"User data saved locally (virtual rider power {profile['power_w']} W, "
             f"fixed cadence {altitude['virtual_cadence_rpm']} rpm, "
-            f"gear {altitude['gear_current']}, formula active).",
+            f"gear {altitude['gear_current']}, grade averaging "
+            f"{altitude['grade_window_m']} m, formula active).",
             "ok",
         )
 
@@ -3304,9 +3335,41 @@ class DaumApp(tk.Tk):
         data = self.last_data
         return max(0.0, float(data.cadence_rpm)) if data is not None else 0.0
 
-    def _computed_speed_kmh(self) -> float:
-        """Current speed v from the selected gear's unfolding and cadence."""
+    def _grade_window_m(self) -> int:
+        """Grade averaging interval in metres (bounded to avoid DEM noise)."""
+        return max(int(MIN_GRADE_WINDOW_M), min(int(MAX_GRADE_WINDOW_M), self._get_int(
+            self.grade_window_var, int(DEFAULT_GRADE_WINDOW_M)
+        )))
+
+    def _route_grade_pct(self, distance_m: Optional[float] = None) -> float:
+        """Signed Gaussian-averaged grade at ``distance_m`` in travel direction."""
+        route = self.gpx_route
+        if route is None:
+            return 0.0
+        d = self.gpx_distance_m if distance_m is None else float(distance_m)
+        grade = route.grade_at_distance(d, self._grade_window_m())
+        return -grade if bool(getattr(self, "gpx_reverse_var", None) and self.gpx_reverse_var.get()) else grade
+
+    def _raw_speed_kmh(self) -> float:
+        """Instantaneous speed from the selected gear's unfolding and cadence."""
         return speed_from_gear(self._current_rollout_m(), self._current_cadence_rpm())
+
+    def _update_speed_filter(self, target_kmh: Optional[float] = None) -> float:
+        """Low-pass the gear/cadence speed so gear shifts ramp smoothly (-20 dB / 3 s)."""
+        target = self._raw_speed_kmh() if target_kmh is None else float(target_kmh)
+        now = time.monotonic()
+        prev = self._filtered_speed_kmh
+        last_t = self._speed_filter_time
+        if not self.gpx_running or prev is None or last_t is None or (now - last_t) > 5.0:
+            self._filtered_speed_kmh = target
+        else:
+            self._filtered_speed_kmh = lowpass_speed(prev, target, now - last_t)
+        self._speed_filter_time = now
+        return self._filtered_speed_kmh
+
+    def _computed_speed_kmh(self) -> float:
+        """Current low-passed speed v (km/h) used for display and resistance."""
+        return self._update_speed_filter()
 
     def _compiled_resistance_formula(self):
         """Return (compiled_code, expression, error) using a small cache."""
@@ -3365,6 +3428,7 @@ class DaumApp(tk.Tk):
             "mass_kg": params["weight_kg"],
             "min_watts": MIN_RESISTANCE_WATTS,
             "max_watts": MAX_RESISTANCE_WATTS,
+            "grade_window_m": self._grade_window_m(),
         })
         return params
 
@@ -3374,11 +3438,15 @@ class DaumApp(tk.Tk):
             return
         params = self._virtual_ride_params()
         self._virtual_submit("set_ride_params", params)
-        v = speed_from_gear(params["rollout_m"], params["cadence_rpm"])
+        v = (
+            float(self.last_data.speed_kmh)
+            if self.last_data is not None and self.last_data.speed_kmh > 0
+            else speed_from_gear(params["rollout_m"], params["cadence_rpm"])
+        )
         grade = 0.0
         if self.gpx_route is not None:
             point = self.gpx_route.point_at_distance(self.gpx_distance_m)
-            grade = self._effective_gpx_grade(point.grade_pct) if point else 0.0
+            grade = self._route_grade_pct(point.distance_m) if point else 0.0
         self.target_watts = self._resistance_watts(grade, speed_kmh=v)
         self.target_var.set(self.target_watts)
         self.tile_target.set(str(self.target_watts))
@@ -3407,6 +3475,9 @@ class DaumApp(tk.Tk):
     def _on_virtual_cadence_changed(self) -> None:
         self._on_gear_changed()
 
+    def _on_grade_window_changed(self) -> None:
+        self._on_gear_changed()
+
     def _on_gear_changed(self) -> None:
         self._refresh_gpx_live_values()
         if self.gpx_route is not None:
@@ -3421,6 +3492,21 @@ class DaumApp(tk.Tk):
         if new != current:
             self.gear_current_var.set(new)
             self._on_gear_changed()
+
+    def _on_gear_shortcut(self, event: "tk.Event") -> str:
+        """W/Up increases gear by 1, S/Down decreases gear by 1."""
+        if (event.state or 0) & (0x4 | 0x8 | 0x20 | 0x40 | 0x80):
+            return ""  # ignore Ctrl/Alt/Meta combinations
+        key = (event.keysym or "").lower()
+        if key not in ("w", "up", "s", "down"):
+            return ""
+        focus = self.focus_get()
+        if focus is not None and focus.winfo_class() in (
+            "Entry", "TEntry", "Spinbox", "TSpinbox", "TCombobox", "Text", "Treeview"
+        ):
+            return ""  # do not hijack typing, spinboxes, lists or comboboxes
+        self._shift_gear(1 if key in ("w", "up") else -1)
+        return "break"
 
     def _gpx_target_watts(self, grade_pct: float, speed_kmh: Optional[float] = None) -> int:
         """Target watts from the formula using gear/cadence speed and slope."""
@@ -3447,6 +3533,18 @@ class DaumApp(tk.Tk):
             hr = 0
             cadence = 0
             distance_km = self.gpx_distance_m / 1000.0 if self.gpx_route is not None else 0.0
+        if self.gpx_running and self.gpx_route is not None:
+            # In route mode the cockpit may report generated power as 0 (and its
+            # own speed).  Show the resistance sent to the ergometer and the
+            # speed derived from cadence and the selected gear instead.
+            power_w = (
+                self.gpx_last_applied_watts
+                if self.gpx_last_applied_watts is not None
+                else self.target_watts
+            )
+            speed = self._computed_speed_kmh()
+            if self.virtual_mode and data is not None:
+                speed = float(data.speed_kmh)
         hr_label = getattr(self, "gpx_hr_label", None)
         cad_label = getattr(self, "gpx_cadence_label", None)
         if hr_label is not None:
@@ -3456,7 +3554,9 @@ class DaumApp(tk.Tk):
         label.config(
             text=f"POWER {power_w} W    DIST {distance_km:.2f} km    SPEED {speed:.1f} km/h"
         )
-        self._update_resistance_calculation()
+        self._update_resistance_calculation(
+            speed=float(data.speed_kmh) if (self.virtual_mode and data is not None) else None
+        )
         self._on_gpx_stats_configure()
 
     def _update_resistance_calculation(self, point=None, speed: Optional[float] = None) -> None:
@@ -3475,7 +3575,7 @@ class DaumApp(tk.Tk):
             if point is None:
                 point = route.point_at_distance(self.gpx_distance_m)
             if point is not None:
-                grade = self._effective_gpx_grade(point.grade_pct)
+                grade = self._route_grade_pct(point.distance_m)
         watts = self._resistance_watts(grade, speed_kmh=v)
         v_ms = speed_kmh_to_ms(v)
         var.set(
@@ -3505,7 +3605,7 @@ class DaumApp(tk.Tk):
             return
         if point is None:
             point = route.point_at_distance(self.gpx_distance_m)
-        grade = self._effective_gpx_grade(point.grade_pct) if point else 0.0
+        grade = self._route_grade_pct(point.distance_m) if point else 0.0
         target = self._gpx_target_watts(grade)
         remaining = max(0.0, route.total_distance_m - self.gpx_distance_m)
         progress = route.progress(self.gpx_distance_m) * 100.0
@@ -3517,7 +3617,7 @@ class DaumApp(tk.Tk):
             f"Dist: {self.gpx_distance_m/1000:.2f} / {route.total_distance_m/1000:.2f} km "
             f"({progress:.1f}%, rem {remaining/1000:.2f} km)\n"
             f"Alt: {(point.ele if point else 0.0):.0f} m  "
-            f"Grade: {(point.grade_pct if point else 0.0):+.1f}%  Target: {target} W  |  "
+            f"Grade: {grade:+.1f}%  Target: {target} W  |  "
             f"Ascent: {route.total_ascent_m:.0f} m  Descent: {route.total_descent_m:.0f} m  "
             f"Range: {route.min_ele:.0f}..{route.max_ele:.0f} m"
         )
@@ -3560,9 +3660,11 @@ class DaumApp(tk.Tk):
         self.gpx_paused = False
         self.gpx_last_applied_watts = None
         self.gpx_last_apply_time = 0.0
+        self._filtered_speed_kmh = None
+        self._speed_filter_time = None
 
         point = route.point_at_distance(self.gpx_distance_m)
-        grade = self._effective_gpx_grade(point.grade_pct if point else 0.0)
+        grade = self._route_grade_pct(self.gpx_distance_m)
         watts = self._gpx_target_watts(grade)
         self.target_watts = watts
         self.target_var.set(watts)
@@ -3621,10 +3723,12 @@ class DaumApp(tk.Tk):
         self.virtual_ride_active = True
         self.gpx_last_applied_watts = None
         self.gpx_last_apply_time = 0.0
+        self._filtered_speed_kmh = None
+        self._speed_filter_time = None
 
         params = self._virtual_ride_params()
         point = route.point_at_distance(start_m)
-        grade = self._effective_gpx_grade(point.grade_pct) if point else 0.0
+        grade = self._route_grade_pct(start_m) if point else 0.0
         v = speed_from_gear(params["rollout_m"], params["cadence_rpm"])
         self.target_watts = self._resistance_watts(grade, speed_kmh=v)
         self.target_var.set(self.target_watts)
@@ -3703,12 +3807,16 @@ class DaumApp(tk.Tk):
             self.gpx_paused = True
             self.gpx_pause_button.config(text="Resume")
             self.gpx_status_var.set("Paused - target reduced to 25 W")
+            self._filtered_speed_kmh = None
+            self._speed_filter_time = None
             self._submit("set_watt", 25)
             self._log("GPX route paused.")
         else:
             self.gpx_paused = False
             self.gpx_pause_button.config(text="Pause")
             self.gpx_status_var.set("Running")
+            self._filtered_speed_kmh = None
+            self._speed_filter_time = None
             # re-apply based on current position
             self._apply_gpx_target(force=True)
             self._log("GPX route resumed.")
@@ -3765,6 +3873,14 @@ class DaumApp(tk.Tk):
             self._stop_gpx(finished=True)
             return
         self._apply_gpx_target(force=False)
+        if self.virtual_mode:
+            # The virtual worker evaluates the formula (Gaussian-averaged grade
+            # and low-passed speed).  Mirror its calculated resistance so the
+            # POWER readout, target field and recording show live changes.
+            watts = int(round(float(data.power_w)))
+            self.target_watts = watts
+            self.target_var.set(watts)
+            self.tile_target.set(str(watts))
         self._refresh_gpx_info()
         self._maybe_center_map_on_position(
             route.point_at_distance(self.gpx_distance_m)
@@ -3772,9 +3888,6 @@ class DaumApp(tk.Tk):
         # Keep the altitude profile live on every data frame (~0.5 s);
         # OSM redraws at the refresh rate chosen in the GPX tab.
         self._draw_gpx_route()
-
-    def _effective_gpx_grade(self, grade_pct: float) -> float:
-        return -float(grade_pct) if bool(getattr(self, "gpx_reverse_var", None) and self.gpx_reverse_var.get()) else float(grade_pct)
 
     def _effective_gpx_heading(self, point) -> Optional[float]:
         route = self.gpx_route
@@ -3800,7 +3913,7 @@ class DaumApp(tk.Tk):
         point = route.point_at_distance(self.gpx_distance_m)
         if point is None:
             return
-        watts = self._gpx_target_watts(self._effective_gpx_grade(point.grade_pct))
+        watts = self._gpx_target_watts(self._route_grade_pct(self.gpx_distance_m))
         now = time.monotonic()
         changed = self.gpx_last_applied_watts is None or abs(watts - self.gpx_last_applied_watts) >= 5
         # rate-limit updates to avoid flooding the cockpit
