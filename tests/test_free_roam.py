@@ -20,6 +20,7 @@ from daum_ergometer.free_roam import (
     OsmNetwork,
     OsmNode,
     OsmWay,
+    apply_gpx_elevations,
     enrich_node_elevations,
     fetch_osm_area,
     parse_overpass,
@@ -283,19 +284,41 @@ class FreeRoamRideTests(_IoMixin, unittest.TestCase):
         self.assertGreater(ride.traveled_m, 37.0)
 
     def test_turn_around_override_reverses_grade(self) -> None:
-        net = self.make_network()
-        ride = FreeRoamRide(net, 47.0, 7.9995)
+        # Straight 3 % climb with a side junction 300 m from the start.
+        m_per_lon = 111320.0 * math.cos(math.radians(47.0))
+        nodes = {
+            i: OsmNode(i, 47.0, 8.0 + i * 50.0 / m_per_lon, ele=100.0 + 1.5 * i)
+            for i in range(11)
+        }
+        side_lon = 8.0 + 6 * 50.0 / m_per_lon
+        nodes[100] = OsmNode(100, 47.001, side_lon, ele=105.0)
+        nodes[101] = OsmNode(101, 46.999, side_lon, ele=105.0)
+        ways = {
+            1: OsmWay(1, "secondary", list(range(11)), name="Climb"),
+            2: OsmWay(2, "cycleway", [100, 6, 101], name="Side"),
+        }
+        net = OsmNetwork(nodes, ways, ["secondary", "cycleway"])
+        ride = FreeRoamRide(net, 47.0, 8.0 + 1.0 / m_per_lon)
+        for _ in range(40):
+            if ride.crossing is not None:
+                break
+            ride.advance(10.0)
+        self.assertIsNotNone(ride.crossing)
+        self.assertEqual(ride.crossing.node_id, 6)
+        # Override the >2-way default with option 1 (straight uphill).
+        self.assertTrue(ride.select_option(1))
         forward = ride.grade_pct(500.0)
         self.assertGreater(forward, 1.0)
-        self.assertEqual(ride.way_id, 10)
-        self.assertTrue(ride.advance(10.0))
+        # Change mind before the junction: turn around (0), climb back down.
         self.assertTrue(ride.select_option(0))
-        for _ in range(10):
+        for _ in range(20):
             if ride.direction < 0:
                 break
             ride.advance(10.0)
         self.assertEqual(ride.direction, -1)
         self.assertIsNone(ride.crossing)
+        for _ in range(10):
+            ride.advance(10.0)
         backward = ride.grade_pct(500.0)
         self.assertLess(backward, -1.0)
         self.assertLess(abs(backward + forward), 4.0)
@@ -456,6 +479,23 @@ class GpxOverlayTests(unittest.TestCase):
         # while a 65 m deviation is clearly "left".
         self.assertLess(25.0, route_tolerance_m(15.0))
         self.assertGreater(65.0, route_tolerance_m(15.0))
+
+    def test_apply_gpx_elevations_replaces_noisy_dem_near_track(self) -> None:
+        pts = self.make_route()
+        gpx_points = [(p.lat, p.lon, 100.0 + p.distance_m * 0.03, p.distance_m)
+                      for p in pts]
+        # Midway between the two sampled elevations would be 102.28 m there.
+        gpx_points[1] = (pts[1].lat, pts[1].lon, 104.56, pts[1].distance_m)
+        nodes = {
+            1: OsmNode(1, 47.00005, 8.0005, ele=150.0),     # on track
+            2: OsmNode(2, 47.01, 8.0005, ele=999.0),        # ~1 km off track
+            3: OsmNode(3, 47.0, 8.001, ele=None),           # at second point
+        }
+        updated = apply_gpx_elevations(nodes, gpx_points, max_dist_m=30.0)
+        self.assertEqual(updated, 2)
+        self.assertAlmostEqual(nodes[1].ele, 102.28, delta=0.3)
+        self.assertAlmostEqual(nodes[3].ele, 104.56, delta=0.05)
+        self.assertEqual(nodes[2].ele, 999.0)
 
 
 class NetworkMergeTests(unittest.TestCase):

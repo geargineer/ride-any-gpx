@@ -476,7 +476,13 @@ before a ride starts, the live rider position while riding).
    already known: it starts at the Free-Roam starting point (left) and ends at
    the current position (always at the right boundary of the graph), filling
    with the elevation/grade and distance of the already ridden way while
-   riding; it never shows a future way.
+   riding; it never shows a future way. Free-Roam grade calculation follows
+   the actually ridden track behind the rider and the selected/default way
+   ahead (not arbitrary side roads), and OSM nodes along the loaded GPX track
+   use the GPX track's own elevations instead of the noisier DEM lookup. Away
+   from the GPX track the elevation comes from the Open-Meteo/Copernicus DEM;
+   if that is too noisy for a side trip, increase the **Grade averaging
+   interval** in **User data**.
 6. **Pause** sets 25 W, **Stop** releases control, stops the CSV recording and
    writes a GPX file (`free_roam_*.gpx` in the recording folder) containing
    `<power>`, `<cadence>`, `<hr>`, `<speed>`, `<grade>` and the OSM network in

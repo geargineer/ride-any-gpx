@@ -44,6 +44,7 @@ from .free_roam import (
     FreeRoamRide,
     FreeRoamRouteAdapter,
     OsmNetwork,
+    apply_gpx_elevations,
     default_osm_cache_dir,
     enrich_node_elevations,
     fetch_osm_area,
@@ -1954,6 +1955,19 @@ class DaumApp(tk.Tk):
             return None
         return ((bounds[0] + bounds[2]) / 2.0, (bounds[1] + bounds[3]) / 2.0)
 
+    def _fr_gpx_elevation_points(self) -> Optional[list[tuple[float, float, float, float]]]:
+        """Snapshot of the loaded GPX track elevations for Free-Roam OSM nodes."""
+        route = getattr(self, "gpx_route", None)
+        if route is None or not getattr(route, "points", None):
+            return None
+        if not (getattr(route, "has_elevation", False)
+                or getattr(route, "elevation_added", False)):
+            return None
+        return [
+            (float(p.lat), float(p.lon), float(p.ele), float(p.distance_m))
+            for p in route.points
+        ]
+
     @staticmethod
     def _point_to_route_metrics(lat: float, lon: float, route) -> tuple[float, float]:
         """Return (distance_m, distance_along_route_m) of a point to a GPX route."""
@@ -2153,10 +2167,17 @@ class DaumApp(tk.Tk):
                 f"Loading OSM ways near {lat:.5f}, {lon:.5f} (Overpass API)..."
             )
 
+        gpx_elevation_points = self._fr_gpx_elevation_points()
+
         def worker():
             try:
                 nodes, ways, _path = fetch_osm_area(lat, lon, force=force)
                 source = enrich_node_elevations(nodes)
+                # Where OSM nodes lie on/near the loaded GPX track, use the
+                # GPX track's elevation instead of the noisy DEM lookup.  This
+                # makes the Free-Roam grade match the smooth GPX-route grade.
+                if gpx_elevation_points:
+                    apply_gpx_elevations(nodes, gpx_elevation_points)
                 self._fr_queue.put(("area", gen, nodes, ways, source, None))
             except Exception as exc:
                 self._fr_queue.put(("area", gen, None, None, "", str(exc)))

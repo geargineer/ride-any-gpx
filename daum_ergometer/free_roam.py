@@ -111,6 +111,79 @@ def route_tolerance_m(baseline_dist_m: float) -> float:
     return max(30.0, float(baseline_dist_m) + 15.0)
 
 
+def apply_gpx_elevations(
+    nodes: Dict[int, "OsmNode"],
+    gpx_points: Optional[Sequence[Tuple[float, float, float, float]]],
+    max_dist_m: float = 30.0,
+) -> int:
+    """Use the loaded GPX track's elevations for OSM nodes close to the track.
+
+    ``gpx_points`` contains ``(lat, lon, ele, distance_m)`` tuples.  Free-Roam
+    otherwise relies on the Open-Meteo / Copernicus DEM which is noticeably
+    noisier than a recorded GPX elevation (especially in narrow valleys).  For
+    nodes within ``max_dist_m`` of the GPX polyline the interpolated GPX
+    elevation is therefore substituted before the OSM network is used for
+    grade calculation.  Returns the number of updated nodes.
+    """
+    if not nodes or not gpx_points or len(gpx_points) < 2:
+        return 0
+    pts = [(float(p[0]), float(p[1]), float(p[2])) for p in gpx_points]
+    cell = 0.0012  # ~133 m north/south, ~90 m east/west at lat 47
+    grid: Dict[Tuple[int, int], List[int]] = {}
+    for i, (lat, lon, _ele) in enumerate(pts):
+        key = (int(math.floor(lat / cell)), int(math.floor(lon / cell)))
+        grid.setdefault(key, []).append(i)
+    max_d2 = float(max_dist_m) ** 2
+    updated = 0
+    for node in nodes.values():
+        cos_lat = max(0.2, math.cos(math.radians(node.lat)))
+        m_per_lat = 111320.0
+        m_per_lon = 111320.0 * cos_lat
+        gx = int(math.floor(node.lat / cell))
+        gy = int(math.floor(node.lon / cell))
+        candidates: set[int] = set()
+        for dx in (-2, -1, 0, 1, 2):
+            for dy in (-2, -1, 0, 1, 2):
+                candidates.update(grid.get((gx + dx, gy + dy), ()))
+        if not candidates:
+            continue
+        seg_indices: set[int] = set()
+        for i in candidates:
+            if i > 0:
+                seg_indices.add(i - 1)
+            if i + 1 < len(pts):
+                seg_indices.add(i)
+        if not seg_indices:
+            continue
+        best_d2 = max_d2
+        best_i = -1
+        best_t = 0.0
+        for j in seg_indices:
+            a = pts[j]
+            b = pts[j + 1]
+            ax = (a[1] - node.lon) * m_per_lon
+            ay = (a[0] - node.lat) * m_per_lat
+            bx = (b[1] - node.lon) * m_per_lon
+            by = (b[0] - node.lat) * m_per_lat
+            dx = bx - ax
+            dy = by - ay
+            den = dx * dx + dy * dy
+            t = 0.0 if den <= 1e-9 else max(0.0, min(1.0, -(ax * dx + ay * dy) / den))
+            qx = ax + dx * t
+            qy = ay + dy * t
+            d2 = qx * qx + qy * qy
+            if d2 <= best_d2:
+                best_d2 = d2
+                best_i = j
+                best_t = t
+        if best_i >= 0:
+            a = pts[best_i]
+            b = pts[best_i + 1]
+            node.ele = a[2] + (b[2] - a[2]) * best_t
+            updated += 1
+    return updated
+
+
 def _bearing(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     phi1, phi2 = math.radians(lat1), math.radians(lat2)
     dlon = math.radians(lon2 - lon1)
@@ -644,9 +717,17 @@ class OsmNetwork:
         return Crossing(node_id, current_heading_deg, options)
 
     def _walk_profile(
-        self, way_id: int, pos_m: float, direction: int, reach_m: float
+        self, way_id: int, pos_m: float, direction: int, reach_m: float,
+        choice_fn: Optional[Callable[[int, "Crossing"], Optional[int]]] = None,
     ) -> List[Tuple[float, float, float]]:
-        """Walk ``reach_m`` along the graph in one direction, preferring straight ahead."""
+        """Walk ``reach_m`` along the graph in one direction.
+
+        Without ``choice_fn`` the first (straightest) option is followed at each
+        junction (old behaviour, also used for the static part before the ride
+        start).  With ``choice_fn(node_id, crossing)`` the caller can supply the
+        rider's selected/default way at each junction; returning ``None`` stops
+        the walk there.
+        """
         way = self.ways.get(way_id)
         s = self._way_s.get(way_id)
         if way is None or not s or len(s) != len(way.nodes):
@@ -679,7 +760,15 @@ class OsmNetwork:
                 crossing = self.crossing_options(end_node, heading)
                 if not crossing.options:
                     break
-                opt = crossing.options[0]  # straight-ahead continuation
+                opt_number = 1
+                if choice_fn is not None:
+                    chosen_num = choice_fn(end_node, crossing)
+                    if chosen_num is None:
+                        break
+                    opt_number = int(chosen_num)
+                if not (1 <= opt_number <= len(crossing.options)):
+                    break
+                opt = crossing.options[opt_number - 1]
                 s_node = self.node_distance_on_way(opt.way_id, end_node)
                 if s_node is None:
                     break
@@ -702,11 +791,18 @@ class OsmNetwork:
                 heading = _bearing(prev[0], prev[1], node.lat, node.lon)
                 crossing = self.crossing_options(nid, heading)
                 if crossing.options:
-                    opt = crossing.options[0]
-                    s_node = self.node_distance_on_way(opt.way_id, nid)
-                    if s_node is not None:
-                        cur_way, cur_dir, cur_pos = opt.way_id, opt.direction, s_node
-                        last_node = nid
+                    opt_number = 1
+                    if choice_fn is not None:
+                        chosen_num = choice_fn(nid, crossing)
+                        if chosen_num is None:
+                            break
+                        opt_number = int(chosen_num)
+                    if 1 <= opt_number <= len(crossing.options):
+                        opt = crossing.options[opt_number - 1]
+                        s_node = self.node_distance_on_way(opt.way_id, nid)
+                        if s_node is not None:
+                            cur_way, cur_dir, cur_pos = opt.way_id, opt.direction, s_node
+                            last_node = nid
         return coords
 
     def grade_profile_points(
@@ -793,6 +889,13 @@ class FreeRoamRide:
         self.last_junction_node: Optional[int] = None
         self._last_sample_m = -1e9
         self._lock = threading.RLock()
+        # Static geometric profile behind the starting point (used only to
+        # pad the grade window right at the start, before enough actual past
+        # distance has been ridden).
+        bwd0 = network._walk_profile(self.way_id, self.pos_m, -self.direction, 1700.0)
+        self._start_back_coords: List[Tuple[float, float, float]] = (
+            list(bwd0[1:]) if len(bwd0) > 1 else []
+        )
 
     def _way_heading(self, direction: int) -> Optional[float]:
         way = self.network.ways.get(self.way_id)
@@ -824,13 +927,93 @@ class FreeRoamRide:
                 distance_m=self.traveled_m, grade_pct=grade,
             )
 
+    def _profile_forward_choice(self, node_id: int, crossing: Crossing) -> Optional[int]:
+        """Way actually expected at an upcoming junction for the grade profile.
+
+        At the current previewed junction use the rider's selected override (or
+        automatic default); at junctions farther ahead use the same automatic
+        default (1 for up to two ways, 2 for more than two).  A dead end or a
+        selected U-turn returns ``None`` so the forward profile stops there.
+        """
+        current = self.crossing
+        if current is not None and current.node_id == node_id:
+            number = current.choice
+        else:
+            number = crossing.default_number
+        if number <= 0 or number > len(crossing.options):
+            return None
+        return number
+
+    def _grade_profile_points(self, reach_m: float) -> Tuple[List[GpxPoint], float]:
+        """Known elevation profile around the current position.
+
+        Behind the rider the actual ridden track (the recorded samples from the
+        starting point) is used, matching the GPX-route behaviour.  Only the
+        part ahead is extrapolated along the known current way and the
+        selected/default continuation, instead of guessing arbitrary roads in
+        both directions.
+        """
+        fwd = self.network._walk_profile(
+            self.way_id, self.pos_m, self.direction, reach_m,
+            choice_fn=self._profile_forward_choice,
+        )
+        if not fwd:
+            return [], 0.0
+        current = fwd[0]
+
+        # Build the path behind the current position (current -> past ...).
+        chain: List[Tuple[float, float, float]] = [current]
+        acc = 0.0
+        prev = current
+
+        def push(pt: Tuple[float, float, float]) -> None:
+            nonlocal acc, prev
+            dist = haversine_m(prev[0], prev[1], pt[0], pt[1])
+            if dist > 0.05:
+                acc += dist
+                chain.append(pt)
+                prev = pt
+
+        limit = reach_m + 40.0
+        for sample in reversed(self.samples):
+            push((sample.lat, sample.lon, sample.ele))
+            if acc >= limit:
+                break
+        if acc < limit:
+            # Only near the start: use the start point and the static network
+            # continuation before it to keep the averaging window complete.
+            push(self.start_point)
+            if acc < limit:
+                for pt in self._start_back_coords:
+                    push(pt)
+                    if acc >= limit:
+                        break
+        behind = list(reversed(chain))[:-1]  # oldest past ... just before current
+        coords = behind + list(fwd)
+        current_index = len(behind)
+
+        points: List[GpxPoint] = []
+        cur_pos_distance = 0.0
+        for i, (lat, lon, ele) in enumerate(coords):
+            if points:
+                dist = haversine_m(points[-1].lat, points[-1].lon, lat, lon)
+                if dist < 0.1:
+                    if i == current_index:
+                        cur_pos_distance = points[-1].distance_m
+                    continue
+                total = points[-1].distance_m + dist
+            else:
+                total = 0.0
+            if i == current_index:
+                cur_pos_distance = total
+            points.append(GpxPoint(lat=lat, lon=lon, ele=ele, distance_m=total))
+        return points, cur_pos_distance
+
     def grade_pct(self, window_m: float = DEFAULT_GRADE_WINDOW_M) -> float:
         """Gaussian-averaged grade in travel direction, same as GPX routes."""
         with self._lock:
             reach = max(60.0, float(window_m) / 2.0 + 40.0)
-            pts, cur_d = self.network.grade_profile_points(
-                self.way_id, self.pos_m, self.direction, reach
-            )
+            pts, cur_d = self._grade_profile_points(reach)
             if len(pts) < 2:
                 return 0.0
             return gaussian_grade_pct(pts, cur_d, window_m)
