@@ -2195,7 +2195,8 @@ class DaumApp(tk.Tk):
         if pos is not None:
             _dist, along = self._point_to_route_metrics(pos.lat, pos.lon, route)
         else:
-            coords = self._gpx_start_coords()
+            # No active ride: prefetch ahead of the selected Free-Roam start.
+            coords = self._free_roam_coords_from_ui()
             if coords is None:
                 return
             _dist, along = self._point_to_route_metrics(coords[0], coords[1], route)
@@ -2796,6 +2797,11 @@ class DaumApp(tk.Tk):
                     "ok",
                 )
                 self._fr_map_render_key = None
+                # Forget any previous (stopped) ride so the marker shows the
+                # new starting point immediately.
+                self.free_roam_ride = None
+                self._fr_last_grade_pct = 0.0
+                self._update_free_roam_crossing_ui()
                 # Load OSM ways around the new start (merge into loaded graph
                 # or start fresh if nothing is loaded yet) and show the marker.
                 self._ensure_free_roam_start_area(snapped[0], snapped[1])
@@ -2822,6 +2828,9 @@ class DaumApp(tk.Tk):
         self.free_roam_lon_var.set(f"{latlon[1]:.6f}")
         self.free_roam_center = latlon
         self._fr_view_auto_gpx = False
+        self.free_roam_ride = None
+        self._fr_last_grade_pct = 0.0
+        self._update_free_roam_crossing_ui()
         self.free_roam_status_var.set(
             f"Starting point set: {latlon[0]:.5f}, {latlon[1]:.5f} "
             f"({near[3]:.0f} m to nearest ridable way)."
