@@ -147,44 +147,144 @@ class OsmNetworkTests(_IoMixin, unittest.TestCase):
 
 
 class FreeRoamRideTests(_IoMixin, unittest.TestCase):
-    def test_advance_stops_at_junction_and_choose_continues(self) -> None:
-        net = self.make_network()
-        ride = FreeRoamRide(net, 47.0, 7.9995)  # ~55 m west of junction 2
+    def make_two_option_network(self) -> OsmNetwork:
+        """East road ends at node 2; only the cross road north/south remains."""
+        nodes = {
+            1: OsmNode(1, 47.0, 7.9990, ele=100.0),
+            2: OsmNode(2, 47.0, 8.0000, ele=100.0),
+            4: OsmNode(4, 47.0010, 8.0000, ele=100.0),
+            5: OsmNode(5, 46.9990, 8.0000, ele=100.0),
+        }
+        ways = {
+            10: OsmWay(10, "secondary", [1, 2], name="East Road"),
+            20: OsmWay(20, "cycleway", [4, 2, 5], name="North-South Path"),
+        }
+        return OsmNetwork(nodes, ways, list(DEFAULT_ALLOWED_HIGHWAYS))
+
+    def test_more_than_two_ways_defaults_to_option_2(self) -> None:
+        net = self.make_network()  # straight + south + north = 3 options
+        ride = FreeRoamRide(net, 47.0, 7.9995)
         self.assertEqual(ride.way_id, 10)
         self.assertEqual(ride.direction, 1)
-        # Advance in small increments until the ride waits at the crossing.
-        for _ in range(20):
-            wait = ride.advance(10.0, power_w=120, cadence_rpm=90,
-                                heart_rate=110, speed_kmh=20, dt_s=0.5)
-            if wait:
-                break
-        self.assertTrue(ride.waiting)
+        self.assertTrue(ride.advance(10.0))  # junction preview appears
         self.assertIsNotNone(ride.crossing)
-        self.assertTrue(ride.crossing.options)
-        # Distance travelled while waiting is discarded.
-        traveled_before = ride.traveled_m
-        ride.advance(50.0)
-        self.assertAlmostEqual(ride.traveled_m, traveled_before)
-        # Choice 1 is a real branch (not U-turn).
-        self.assertTrue(ride.choose(1))
+        self.assertEqual(len(ride.crossing.options), 3)
+        self.assertEqual(ride.crossing.default_number, 2)
+        self.assertEqual(ride.crossing.choice, 2)
         self.assertFalse(ride.waiting)
+        traveled = ride.traveled_m
+        # Movement never stops; the default option (2 = cross road south) is
+        # applied automatically on reaching the junction.
+        for _ in range(10):
+            if ride.way_id != 10:
+                break
+            ride.advance(10.0, power_w=120, cadence_rpm=90,
+                         heart_rate=110, speed_kmh=20, dt_s=0.5)
+        self.assertEqual(ride.way_id, 20)
+        self.assertEqual(ride.direction, 1)
         self.assertIsNone(ride.crossing)
-        self.assertFalse(ride.choose(99))
-        ride.advance(20.0)
-        self.assertGreater(ride.traveled_m, traveled_before)
+        self.assertFalse(ride.waiting)
+        self.assertGreater(ride.traveled_m, traveled)
+        self.assertGreater(ride.traveled_m, 37.0)
 
-    def test_turn_around_reverses_grade(self) -> None:
+    def test_two_ways_default_to_option_1(self) -> None:
+        net = self.make_two_option_network()
+        ride = FreeRoamRide(net, 47.0, 7.9995)
+        self.assertTrue(ride.advance(10.0))
+        self.assertEqual(len(ride.crossing.options), 2)
+        self.assertEqual(ride.crossing.default_number, 1)
+        for _ in range(10):
+            if ride.way_id != 10:
+                break
+            ride.advance(10.0)
+        self.assertEqual(ride.way_id, 20)
+        self.assertEqual(ride.direction, 1)  # south toward node 5
+        self.assertIsNone(ride.crossing)
+        self.assertFalse(ride.waiting)
+
+    def test_one_way_defaults_to_option_1_and_dead_end_turns_around(self) -> None:
+        nodes = {
+            1: OsmNode(1, 47.0, 7.9990, ele=100.0),
+            2: OsmNode(2, 47.0, 8.0000, ele=100.0),
+            4: OsmNode(4, 47.0010, 8.0000, ele=100.0),
+        }
+        ways = {
+            10: OsmWay(10, "secondary", [1, 2], name="East Road"),
+            20: OsmWay(20, "cycleway", [4, 2], name="North Path"),
+        }
+        net = OsmNetwork(nodes, ways, list(DEFAULT_ALLOWED_HIGHWAYS))
+        ride = FreeRoamRide(net, 47.0, 7.9995)
+        self.assertTrue(ride.advance(10.0))
+        self.assertEqual(len(ride.crossing.options), 1)
+        self.assertEqual(ride.crossing.choice, 1)
+        for _ in range(10):
+            if ride.way_id != 10:
+                break
+            ride.advance(10.0)
+        self.assertEqual(ride.way_id, 20)
+        self.assertEqual(ride.direction, -1)  # north toward node 4
+
+        # Dead end (way 10 only): no option -> default 0 (turn around).
+        dead_nodes = {
+            1: OsmNode(1, 47.0, 7.9990, ele=100.0),
+            2: OsmNode(2, 47.0, 8.0000, ele=100.0),
+        }
+        dead = OsmNetwork(dead_nodes, {10: OsmWay(10, "secondary", [1, 2])},
+                          ["secondary"])
+        ride = FreeRoamRide(dead, 47.0, 7.9995)
+        self.assertTrue(ride.advance(10.0))
+        self.assertEqual(ride.crossing.options, [])
+        self.assertEqual(ride.crossing.default_number, 0)
+        self.assertEqual(ride.crossing.choice, 0)
+        for _ in range(10):
+            if ride.direction < 0:
+                break
+            ride.advance(10.0)
+        self.assertEqual(ride.direction, -1)
+        self.assertIsNone(ride.crossing)
+        self.assertFalse(ride.waiting)
+
+    def test_override_before_junction_and_change_mind(self) -> None:
+        net = self.make_network()
+        ride = FreeRoamRide(net, 47.0, 7.9995)
+        self.assertTrue(ride.advance(10.0))
+        self.assertEqual(ride.crossing.default_number, 2)
+        # Rider chooses option 1 before the junction, then changes to 3, then
+        # settles on option 1; the ride has not jumped or stopped.
+        self.assertEqual(ride.way_id, 10)
+        self.assertTrue(ride.select_option(1))
+        self.assertEqual(ride.crossing.choice, 1)
+        self.assertTrue(ride.select_option(3))
+        self.assertEqual(ride.crossing.choice, 3)
+        self.assertFalse(ride.select_option(99))
+        self.assertEqual(ride.crossing.choice, 3)
+        self.assertTrue(ride.select_option(1))
+        self.assertEqual(ride.crossing.choice, 1)
+        self.assertAlmostEqual(ride.traveled_m, 10.0)
+        for _ in range(10):
+            ride.advance(10.0)
+            if ride.crossing is None:
+                break
+        # Option 1 is the straight continuation of Main (east).
+        self.assertEqual(ride.way_id, 10)
+        self.assertEqual(ride.direction, 1)
+        self.assertIsNone(ride.crossing)
+        self.assertGreater(ride.traveled_m, 37.0)
+
+    def test_turn_around_override_reverses_grade(self) -> None:
         net = self.make_network()
         ride = FreeRoamRide(net, 47.0, 7.9995)
         forward = ride.grade_pct(500.0)
         self.assertGreater(forward, 1.0)
         self.assertEqual(ride.way_id, 10)
-        # Enter crossing state then choose 0 (U-turn).
-        for _ in range(20):
-            if ride.advance(10.0):
+        self.assertTrue(ride.advance(10.0))
+        self.assertTrue(ride.select_option(0))
+        for _ in range(10):
+            if ride.direction < 0:
                 break
-        self.assertTrue(ride.waiting)
-        self.assertTrue(ride.choose(0))
+            ride.advance(10.0)
+        self.assertEqual(ride.direction, -1)
+        self.assertIsNone(ride.crossing)
         backward = ride.grade_pct(500.0)
         self.assertLess(backward, -1.0)
         self.assertLess(abs(backward + forward), 4.0)
@@ -250,30 +350,27 @@ class CrossingVisibilityTests(unittest.TestCase):
         self.assertEqual(ride.direction, 1)
         self.assertGreater(ride.traveled_m, 40.0)
 
-    def test_visible_crossing_waits_and_skip_continues(self) -> None:
+    def test_visible_crossing_preview_can_be_skipped(self) -> None:
         net = self.make_crossing_network()
         start_lon = 8.0 - 0.0002
+        state = {"visible": True}
         ride = FreeRoamRide(net, 47.0, start_lon,
-                            crossing_visible=lambda _nid: True)
-        wait = False
-        for _ in range(8):
-            wait = ride.advance(10.0)
-            if wait:
-                break
-        self.assertTrue(wait)
-        self.assertTrue(ride.waiting)
+                            crossing_visible=lambda _nid: state["visible"])
+        self.assertTrue(ride.advance(10.0))
         self.assertIsNotNone(ride.crossing)
         self.assertEqual(ride.crossing.node_id, 2)
-        # Panning the junction out of view ignores it; the ride continues on
-        # the current way without waiting.
-        self.assertTrue(ride.skip_crossing())
         self.assertFalse(ride.waiting)
+        # Panning the junction out of view dismisses the preview; the ride
+        # continues on the current way and passes the ignored junction.
+        state["visible"] = False
+        self.assertTrue(ride.skip_crossing())
         self.assertIsNone(ride.crossing)
         self.assertEqual(ride.way_id, 10)
         wait = ride.advance(20.0)
         self.assertFalse(wait)
-        self.assertGreater(ride.traveled_m, 30.0)
+        self.assertGreater(ride.traveled_m, 25.0)
         self.assertEqual(ride.way_id, 10)
+        self.assertEqual(ride.direction, 1)
 
     def test_invisible_crossing_automatically_takes_straightest_at_way_end(self) -> None:
         # Way 10 ends at node 2 where way 20 crosses: ignoring the invisible
@@ -299,20 +396,18 @@ class CrossingVisibilityTests(unittest.TestCase):
         self.assertIsNone(ride.crossing)
         self.assertGreater(ride.traveled_m, 37.0)
 
-    def test_predicate_false_then_true_can_wait_at_junction(self) -> None:
+    def test_predicate_false_then_true_shows_preview_and_auto_passes(self) -> None:
         net = self.make_crossing_network()
         state = {"visible": False}
         ride = FreeRoamRide(net, 47.0, 8.0 - 0.0002,
                             crossing_visible=lambda _nid: state["visible"])
         self.assertFalse(ride.advance(10.0))  # still approaching, invisible
         state["visible"] = True
-        wait = False
-        for _ in range(8):
-            wait = ride.advance(10.0)
-            if wait:
-                break
-        self.assertTrue(wait)
+        self.assertTrue(ride.advance(1.0))    # preview appears before junction
         self.assertEqual(ride.crossing.node_id, 2)
+        ride.advance(20.0)                     # auto default choice applied
+        self.assertIsNone(ride.crossing)
+        self.assertFalse(ride.waiting)
 
 
 class GpxOverlayTests(unittest.TestCase):

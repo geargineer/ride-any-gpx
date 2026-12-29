@@ -451,16 +451,28 @@ before a ride starts, the live rider position while riding).
    as GPX routes). The rider starts on the GPX route but is not bound to it:
    at the next visible crossing any way can be chosen, and the darker GPX
    reference line disappears as soon as the rider leaves the GPX route.
-5. Only **one** crossing is active at a time: the next junction directly ahead
-   on your way. If that junction is outside the visible OSM map area (panned
-   off-screen, zoomed out of view, or the Free-Roam tab is hidden) it is
-   ignored and the ride continues along the current way (at a way end the
-   straightest continuation is taken automatically). At a visible junction the
-   possible continuations are numbered `1`, `2`, ... clockwise from the way
-   you are riding (current way = `0`). Press the number key or click the button
-   to choose; press `0` to turn around. If you pan the junction out of the map
-   view while waiting, the crossing is ignored as well. Distance travelled
-   while waiting at the junction is ignored.
+5. Only **one** junction is active at a time: the next crossing directly ahead
+   on your way. Movement never pauses at a junction. When it appears (within
+   the approach distance and visible on the map), its possible continuations
+   are numbered `1`, `2`, ... clockwise from the way you are riding (current
+   way = `0` = turn around). Without a rider choice the automatic default is:
+   **two ways to choose -> way `1`**, **more than two ways -> way `2`**
+   (one way -> `1`; dead end with no continuation -> turn around `0`).
+   Before reaching the junction press a number key **0..N** or click the
+   numbered button to override this default; you can change your mind and
+   enter another number any time before the junction, and the selected way is
+   highlighted on the map and in the Free-Roam ride panel. When the junction
+   is reached, the selected/default way is applied automatically and riding
+   continues without stopping. If the junction is not visible on the current
+   map view (panned away, zoomed out, tab hidden, or preview dismissed by
+   panning the junction out of view), it is ignored and the ride continues
+   along the current way; at a way end the straightest continuation is taken
+   automatically.
+   The compact profile in the bottom stats panel can only show what is
+   already known: it starts at the Free-Roam starting point (left) and ends at
+   the current position (always at the right boundary of the graph), filling
+   with the elevation/grade and distance of the already ridden way while
+   riding; it never shows a future way.
 6. **Pause** sets 25 W, **Stop** releases control, stops the CSV recording and
    writes a GPX file (`free_roam_*.gpx` in the recording folder) containing
    `<power>`, `<cadence>`, `<hr>`, `<speed>`, `<grade>` and the OSM network in

@@ -449,6 +449,7 @@ class DaumApp(tk.Tk):
         self._fr_crossing_buttons: list[ttk.Button] = []
         self._fr_crossing_choice_count = -1
         self._fr_crossing_waiting = False
+        self._fr_crossing_node: Optional[int] = None
         self._fr_info_text = ""
         self._fr_mini_profile_width = 340
         self._fr_mini_profile_height = 92
@@ -1768,9 +1769,11 @@ class DaumApp(tk.Tk):
         self.fr_crossing_buttons_frame.pack(fill="x")
         tk.Label(
             sec,
-            text="Only the next junction directly ahead and visible on the map is "
-                 "numbered: press 1, 2, ... for the ways clockwise from your current "
-                 "way, or 0 to turn around. Off-screen junctions are ignored.",
+            text="Next junction ahead and visible on the map: the ride keeps moving. "
+                 "Auto default is way 1 for two choices and way 2 for more than two. "
+                 "Press 0..N (or click) before the junction to override, and change "
+                 "your mind any time before reaching it. 0 = turn around; "
+                 "off-screen junctions are ignored.",
             bg=PANEL, fg=MUTED, wraplength=300, justify="left", font=("DejaVu Sans", 8),
         ).pack(fill="x", pady=(6, 0))
         tk.Label(
@@ -2307,7 +2310,7 @@ class DaumApp(tk.Tk):
     def _refresh_free_roam_crossing_ui_if_needed(self) -> None:
         """Update crossing labels after prefetched ways were merged into the graph."""
         ride = self.free_roam_ride
-        if ride is not None and ride.waiting and ride.crossing is not None:
+        if ride is not None and self.free_roam_running and ride.crossing is not None:
             try:
                 with ride._lock:
                     ride._refresh_crossing(ride.crossing.node_id)
@@ -2315,6 +2318,7 @@ class DaumApp(tk.Tk):
                 pass
             self._update_free_roam_crossing_ui()
             self._refresh_free_roam_info()
+            self._draw_free_roam_map()
 
     def _center_free_roam_map(self) -> None:
         pos = self._free_roam_position()
@@ -2571,34 +2575,42 @@ class DaumApp(tk.Tk):
 
             # Crossing badges: only the next junction ahead, and only while it
             # is visible in the current map view. 1..N are clockwise options,
-            # 0 = turn around.
-            crossing = ride.crossing
-            if (crossing is not None and ride.waiting
-                    and self._fr_node_visible(crossing.node_id)):
+            # 0 = turn around.  The selected (or automatic default) option is
+            # highlighted; the rider can still change it before the junction.
+            crossing = ride.crossing if self.free_roam_running else None
+            if crossing is not None and self._fr_node_visible(crossing.node_id):
                 node = net.nodes.get(crossing.node_id)
                 if node is not None:
                     nx, ny = to_canvas(node.lat, node.lon)
                     canvas.create_oval(nx - 6, ny - 6, nx + 6, ny + 6,
                                        fill=YELLOW, outline="#111827", width=2,
                                        tags="fr_live")
-                    for opts in ([("0", (crossing.current_heading_deg + 180.0) % 360.0, RED)]
-                                 + [(str(o.number), o.heading_deg, "#111827")
-                                    for o in crossing.options]):
-                        label, brng, fill = opts
+                    choice = crossing.choice
+                    default = crossing.default_number
+                    badges = [("0", (crossing.current_heading_deg + 180.0) % 360.0, RED, 0)]
+                    badges += [(str(o.number), o.heading_deg, "#111827", o.number)
+                               for o in crossing.options]
+                    for label, brng, fill, number in badges:
                         rad = math.radians(brng)
                         bx = nx + math.sin(rad) * 38.0
                         by = ny - math.cos(rad) * 38.0
-                        canvas.create_oval(bx - 12, by - 12, bx + 12, by + 12,
-                                           fill=fill, outline="white", width=2,
-                                           tags="fr_live")
+                        chosen = (number == choice)
+                        canvas.create_oval(
+                            bx - 12, by - 12, bx + 12, by + 12,
+                            fill="#15803d" if chosen else fill,
+                            outline=YELLOW if chosen else "white",
+                            width=3 if chosen else 2, tags="fr_live",
+                        )
                         canvas.create_text(bx, by, text=label, fill="white",
                                            font=("DejaVu Sans", 10, "bold"),
                                            tags="fr_live")
-                    lines = ["0: Turn around"]
+                    lines = [f"Next junction: auto {default}, selected {choice}"]
+                    lines.append("0: Turn around" + ("  [selected]" if choice == 0 else ""))
                     for o in crossing.options:
-                        lines.append(f"{o.number}: {o.label or 'way'}")
+                        mark = "  [selected]" if o.number == choice else ""
+                        lines.append(f"{o.number}: {o.label or 'way'}{mark}")
                     box_h = 14 + 14 * len(lines)
-                    canvas.create_rectangle(8, 8, 215, 8 + box_h,
+                    canvas.create_rectangle(8, 8, 270, 8 + box_h,
                                             fill="#111827", outline=YELLOW,
                                             tags="fr_live")
                     for i, ln in enumerate(lines):
@@ -3053,23 +3065,18 @@ class DaumApp(tk.Tk):
         now = time.monotonic()
         dt = 0.0 if self._fr_last_frame_time is None else max(0.0, now - self._fr_last_frame_time)
         self._fr_last_frame_time = now
-        # A waiting crossing whose junction is no longer visible on the map
-        # view is ignored; the ride simply continues along the current way.
-        if ride.waiting and (
-            ride.crossing is None or not self._fr_node_visible(ride.crossing.node_id)
-        ):
-            ride.skip_crossing()
-            self._update_free_roam_crossing_ui()
         grade = ride.grade_pct(self._grade_window_m())
-        was_waiting = ride.waiting
-        if not ride.waiting:
-            wait = ride.advance(
-                delta_m, power_w=data.power_w, cadence_rpm=data.cadence_rpm,
-                heart_rate=data.heart_rate, speed_kmh=data.speed_kmh,
-                grade_pct=grade, dt_s=dt,
-            )
-            if wait and not was_waiting:
-                self._update_free_roam_crossing_ui()
+        prev_crossing_node = ride.crossing.node_id if ride.crossing is not None else None
+        # advance() never waits at a junction: it publishes the upcoming ways
+        # and automatically takes the default/selected one on arrival.
+        ride.advance(
+            delta_m, power_w=data.power_w, cadence_rpm=data.cadence_rpm,
+            heart_rate=data.heart_rate, speed_kmh=data.speed_kmh,
+            grade_pct=grade, dt_s=dt,
+        )
+        new_crossing_node = ride.crossing.node_id if ride.crossing is not None else None
+        if new_crossing_node != prev_crossing_node:
+            self._update_free_roam_crossing_ui()
         if self.virtual_mode:
             watts = int(round(float(data.power_w)))
             self.target_watts = watts
@@ -3134,7 +3141,8 @@ class DaumApp(tk.Tk):
     def _maybe_update_crossing_visibility_later(self) -> None:
         def check() -> None:
             ride = self.free_roam_ride
-            if ride is not None and ride.waiting and self._free_roam_tab_selected():
+            if (ride is not None and self.free_roam_running
+                    and ride.crossing is not None and self._free_roam_tab_selected()):
                 if self._enforce_free_roam_crossing_visibility():
                     self._draw_free_roam_map()
         try:
@@ -3143,9 +3151,9 @@ class DaumApp(tk.Tk):
             pass
 
     def _enforce_free_roam_crossing_visibility(self) -> bool:
-        """Ignore a waiting crossing if its junction left the visible map view."""
+        """Dismiss the junction preview if its junction left the visible map view."""
         ride = self.free_roam_ride
-        if ride is None or not ride.waiting or ride.crossing is None:
+        if ride is None or not self.free_roam_running or ride.crossing is None:
             return False
         canvas = getattr(self, "fr_map_canvas", None)
         if canvas is None or not canvas.winfo_ismapped():
@@ -3161,12 +3169,9 @@ class DaumApp(tk.Tk):
             self._fr_skipping_crossing = False
         if not skipped:
             return False
-        if not self.virtual_mode and self.free_roam_running and not self.free_roam_paused:
-            self._apply_free_roam_target(force=True)
         self._update_free_roam_crossing_ui()
         self._refresh_free_roam_info()
-        self._refresh_free_roam_live_values()
-        self._log("Free-Roam crossing ignored: junction is not visible on the map view.")
+        self._log("Free-Roam junction ignored: it is not visible on the map view.")
         return True
 
     def _maybe_center_free_roam_on_position(self, point, force: bool = False) -> None:
@@ -3228,6 +3233,12 @@ class DaumApp(tk.Tk):
             self.control_label.config(text="not in control", fg=MUTED)
         self.free_roam_running = False
         self.free_roam_paused = False
+        if self.free_roam_ride is not None:
+            try:
+                with self.free_roam_ride._lock:
+                    self.free_roam_ride.skip_crossing()
+            except Exception:
+                pass
         self.fr_pause_button.config(text="Pause")
         if getattr(self, "_fr_virtual_started", False):
             self.virtual_ride_active = False
@@ -3246,58 +3257,58 @@ class DaumApp(tk.Tk):
         self._draw_free_roam_map(force_full=True)
 
     def _choose_free_roam_way(self, number: int) -> bool:
+        """Override the upcoming junction option (can be changed any time before it)."""
         ride = self.free_roam_ride
-        if ride is None or not self.free_roam_running or not ride.waiting:
+        if ride is None or not self.free_roam_running or ride.crossing is None:
             return False
-        if not ride.choose(number):
+        if not ride.select_option(number):
             return False
-        if self._fr_gpx_overlay_visible():
-            # Leaving the GPX route at the crossing hides its reference line
-            # right away (look 40 m ahead along the newly chosen way).
-            self._update_fr_gpx_route_visibility(
-                ride.position(with_grade=False), self._free_roam_lookahead_point(40.0)
-            )
-        self._fr_map_render_key = None
-        self._fr_last_frame_time = time.monotonic()
+        crossing = ride.crossing
+        if number == 0:
+            desc = "Turn around"
+        else:
+            opt = crossing.options[number - 1] if number - 1 < len(crossing.options) else None
+            desc = f"Way {number} ({opt.label if opt and opt.label else 'way'})"
+        self.free_roam_status_var.set(f"Free-Roam: next junction -> {desc}")
+        self._log(f"Free-Roam junction choice set: {desc} (may be changed before junction).", "ok")
         self._update_free_roam_crossing_ui()
-        way = ride.network.ways.get(ride.way_id)
-        label = (way.name or way.highway) if way else "way"
-        desc = "Turn around" if number == 0 else f"Choice {number} ({label})"
-        self.free_roam_status_var.set(f"Free-Roam: {desc}")
-        self._log(f"Free-Roam crossing: {desc}.", "ok")
         self._refresh_free_roam_info()
-        self._refresh_free_roam_live_values()
-        self._draw_free_roam_map(force_full=True)
-        self._maybe_update_mapillary(pane="free_roam", force=True)
-        if not self.virtual_mode:
-            self._apply_free_roam_target(force=True)
+        self._draw_free_roam_map()
         return True
 
     def _update_free_roam_crossing_ui(self) -> None:
         ride = self.free_roam_ride
         frame = getattr(self, "fr_crossing_buttons_frame", None)
-        crossing = ride.crossing if (ride is not None and ride.waiting) else None
+        crossing = ride.crossing if (ride is not None and self.free_roam_running) else None
         count = 0 if crossing is None else len(crossing.options)
-        key = (count, bool(crossing))
-        if key != (self._fr_crossing_choice_count, self._fr_crossing_waiting):
+        node_id = crossing.node_id if crossing is not None else None
+        prev_key = (getattr(self, "_fr_crossing_node", None), self._fr_crossing_choice_count)
+        if (node_id, count) != prev_key:
+            self._fr_crossing_node = node_id
             self._fr_crossing_choice_count = count
-            self._fr_crossing_waiting = bool(crossing)
+            self._fr_crossing_waiting = crossing is not None
             if frame is not None:
                 for child in frame.winfo_children():
                     child.destroy()
-                for n in range(count + 1):
-                    ttk.Button(
-                        frame, text=str(n), width=3, padding=(4, 6),
-                        command=lambda choice=n: self._choose_free_roam_way(choice),
-                    ).pack(side="left", padx=(0, 4), pady=(0, 4))
+                if crossing is not None:
+                    for n in range(count + 1):
+                        ttk.Button(
+                            frame, text=str(n), width=3, padding=(4, 6),
+                            command=lambda choice=n: self._choose_free_roam_way(choice),
+                        ).pack(side="left", padx=(0, 4), pady=(0, 4))
         if crossing is None:
             way = ride.network.ways.get(ride.way_id) if ride else None
             label = (way.name or way.highway) if way else "no way"
             self.free_roam_crossing_var.set(f"No crossing - riding {label}")
         else:
-            lines = ["Choose way (0 = turn around):"]
+            choice = crossing.choice
+            default = crossing.default_number
+            kind = "rider" if crossing.overridden else "auto"
+            lines = [f"Next junction: {kind} choice {choice} (default {default})"]
+            lines.append("0: Turn around" + ("  [selected]" if choice == 0 else ""))
             for opt in crossing.options:
-                lines.append(f"{opt.number}: {opt.label or 'way'}")
+                mark = "  [selected]" if opt.number == choice else ""
+                lines.append(f"{opt.number}: {opt.label or 'way'}{mark}")
             self.free_roam_crossing_var.set("\n".join(lines))
 
     def _save_free_roam_gpx(self, path: Optional[str] = None) -> Optional[str]:
@@ -3358,7 +3369,8 @@ class DaumApp(tk.Tk):
         if ride is None:
             self._set_fr_info_text(
                 "Load an OSM area, then start a Free-Roam ride.\n"
-                "Use 0..9 at junctions; + / - (also numpad) shift gears."
+                "Use 0..9 before a junction to override the auto choice; "
+                "+ / - (also numpad) shift gears."
             )
             return
         if point is None:
@@ -3367,14 +3379,19 @@ class DaumApp(tk.Tk):
         way = ride.network.ways.get(ride.way_id)
         highway = way.highway if way else "-"
         name = (way.name or highway) if way else "-"
-        crossing = ride.crossing if ride.waiting else None
-        choices = ", ".join(
-            [f"0:turn"] + [f"{o.number}:{o.label or 'way'}" for o in crossing.options]
-        ) if crossing else "none"
+        crossing = ride.crossing if self.free_roam_running else None
+        if crossing is not None:
+            sel_txt = f"{crossing.choice} ({'rider' if crossing.overridden else 'auto'})"
+            choices = ", ".join(
+                [f"0:turn"] + [f"{o.number}:{o.label or 'way'}" for o in crossing.options]
+            )
+        else:
+            sel_txt = "none"
+            choices = "none"
         mins = ride.elapsed_s / 60.0
         txt = (
             f"Way: {name} ({highway})  |  Dist: {ride.traveled_m/1000:.2f} km  "
-            f"Time: {mins:.1f} min  Crossing: {'YES' if crossing else 'no'}\n"
+            f"Time: {mins:.1f} min  Next: {sel_txt}\n"
             f"Alt: {point.ele:.0f} m  Grade: {point.grade_pct:+.1f}%  "
             f"Target: {self.target_watts} W  |  Choices: {choices}"
         )
@@ -3440,6 +3457,13 @@ class DaumApp(tk.Tk):
         self._choose_font_size(font, [text], budget, 26, 9)
 
     def _draw_free_roam_profile(self) -> None:
+        """Free-Roam elevation profile: only the ridden part, filled from start.
+
+        Future ways are unknown in Free-Roam, so unlike the GPX route profile
+        this graph covers distance 0 (starting point) to the current position.
+        The current position is therefore always at the right boundary of the
+        plot and the curve fills from left to right while riding.
+        """
         canvas = getattr(self, "fr_mini_profile", None)
         if canvas is None or not canvas.winfo_ismapped():
             return
@@ -3447,40 +3471,74 @@ class DaumApp(tk.Tk):
         h = max(60, canvas.winfo_height())
         canvas.delete("all")
         ride = self.free_roam_ride
-        samples = ride.samples if ride is not None else []
-        if len(samples) < 2:
+        if ride is None:
             canvas.create_text(
-                w / 2, h / 2, text="Free-Roam altitude", fill=MUTED,
+                w / 2, h / 2, text="Free-Roam profile (ridden distance)", fill=MUTED,
                 font=("DejaVu Sans", 8),
             )
             return
         left, right, top, bottom = 34, 8, 10, 14
         pw, ph = max(10, w - left - right), max(10, h - top - bottom)
-        eles = [s.ele for s in samples]
+
+        # Build (distance_from_start_m, elevation_m) from the starting point and
+        # the already ridden samples only (nothing from the future way).
+        slat, slon, sele = getattr(ride, "start_point", (0.0, 0.0, 0.0))
+        prof: list[tuple[float, float]] = [(0.0, float(sele))]
+        prev_lat, prev_lon = float(slat), float(slon)
+        cum = 0.0
+        for s in ride.samples:
+            step = haversine_m(prev_lat, prev_lon, s.lat, s.lon)
+            prev_lat, prev_lon = s.lat, s.lon
+            if step < 0.05 and len(prof) > 1:
+                # Same place (or updated telemetry): keep the latest elevation.
+                prof[-1] = (cum, float(s.ele))
+                continue
+            cum += step
+            prof.append((cum, float(s.ele)))
+        if len(prof) == 1:
+            prof[0] = (0.0, float(ride.position(with_grade=False).ele))
+
+        span = max(prof[-1][0], 1e-6)
+        eles = [e for _d, e in prof]
         min_ele, max_ele = min(eles), max(eles)
         if abs(max_ele - min_ele) < 5:
-            min_ele -= 5
-            max_ele += 5
-        total = max(1.0, ride.traveled_m)
-        coords = []
-        for i, s in enumerate(samples):
-            x = left + (i / max(1, len(samples) - 1)) * pw
-            y = top + (1.0 - (s.ele - min_ele) / (max_ele - min_ele)) * ph
-            coords.extend((x, y))
-        if len(coords) >= 4:
+            mid = (max_ele + min_ele) / 2.0
+            min_ele, max_ele = mid - 5.0, mid + 5.0
+
+        def x_of(dist_m: float) -> float:
+            return left + (max(0.0, min(span, dist_m)) / span) * pw
+
+        def y_of(ele: float) -> float:
+            return top + (1.0 - (ele - min_ele) / (max_ele - min_ele)) * ph
+
+        coords: list[float] = []
+        for dist_m, ele in prof:
+            coords.extend((x_of(dist_m), y_of(ele)))
+        if len(prof) >= 2:
             canvas.create_polygon(
                 *([coords[0], h - bottom] + coords + [coords[-2], h - bottom]),
                 fill="#22384a", outline="",
             )
             canvas.create_line(*coords, fill=CYAN, width=2)
-            canvas.create_oval(coords[-2] - 3, coords[-1] - 3,
-                               coords[-2] + 3, coords[-1] + 3, fill=RED, outline="white")
+        # Current position marker at the right boundary (x = left + pw).
+        cx = (w - right) if len(prof) == 1 else x_of(prof[-1][0])
+        cy = y_of(prof[-1][1])
+        canvas.create_line(cx, top, cx, h - bottom, fill=RED, width=2)
+        canvas.create_oval(cx - 3, cy - 3, cx + 3, cy + 3, fill=RED, outline="white")
+
         canvas.create_text(left - 4, top, text=f"{max_ele:.0f}", anchor="e",
                            fill=MUTED, font=("DejaVu Sans", 7))
         canvas.create_text(left - 4, h - bottom, text=f"{min_ele:.0f}", anchor="e",
                            fill=MUTED, font=("DejaVu Sans", 7))
-        canvas.create_text(w - right, h - 9, text=f"{total/1000:.2f} km", anchor="e",
+        canvas.create_text(left, h - 4, text="0", anchor="w",
                            fill=MUTED, font=("DejaVu Sans", 7))
+        total_km = ride.traveled_m / 1000.0
+        canvas.create_text(w - right, h - 4, text=f"{total_km:.2f} km", anchor="e",
+                           fill=MUTED, font=("DejaVu Sans", 7))
+        grade = float(getattr(self, "_fr_last_grade_pct", 0.0))
+        canvas.create_text(left + 2, top + 1,
+                           text=f"{prof[-1][1]:.0f} m  {grade:+.1f}%",
+                           anchor="nw", fill=FG, font=("DejaVu Sans", 7, "bold"))
 
     # --------------------------------------------------------------- workout
     def _build_workout_tab(self) -> None:
@@ -5770,7 +5828,7 @@ class DaumApp(tk.Tk):
             self._on_gear_changed()
 
     def _on_gear_shortcut(self, event: "tk.Event") -> str:
-        """'+' = Gear +, '-' = Gear - (main keyboard and numpad), 0..9 = crossing."""
+        """'+' / '-' = Gear +/- (numpad too), 0..9 = upcoming junction choice."""
         if (event.state or 0) & (0x4 | 0x8 | 0x20 | 0x40 | 0x80):
             return ""  # ignore Ctrl/Alt/Meta combinations
         key = (event.keysym or "").lower()
@@ -5788,7 +5846,7 @@ class DaumApp(tk.Tk):
             return "break"
         if key.isdigit() and len(key) == 1:
             ride = getattr(self, "free_roam_ride", None)
-            if ride is not None and self.free_roam_running and ride.waiting:
+            if ride is not None and self.free_roam_running and ride.crossing is not None:
                 if self._choose_free_roam_way(int(key)):
                     return "break"
         return ""
