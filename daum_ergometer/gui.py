@@ -35,7 +35,7 @@ from .recorder import TrainingRecorder, safe_filename
 from .worker import ErgometerWorker
 from .virtual_rider import VirtualRiderWorker
 from .workouts import Workout, WorkoutStep, builtin_workouts
-from .gpx import GpxRoute, enrich_route_elevation, haversine_m, load_gpx
+from .gpx import GpxPoint, GpxRoute, enrich_route_elevation, haversine_m, load_gpx
 from .free_roam import (
     DEFAULT_ALLOWED_HIGHWAYS,
     DEFAULT_ROUTE_COLOR,
@@ -404,6 +404,7 @@ class DaumApp(tk.Tk):
         self.free_roam_center: Optional[tuple[float, float]] = None
         self._fr_context_menu_xy: Optional[tuple[int, int]] = None
         self._fr_start_point: Optional[tuple[float, float]] = None
+        self._fr_coords_auto_from_gpx = False
         self._fr_start_distance_km = 0.0
         self._fr_recorder_started = False
         self._fr_virtual_started = False
@@ -430,6 +431,9 @@ class DaumApp(tk.Tk):
         self._fr_info_text = ""
         self._fr_mini_profile_width = 340
         self._fr_mini_profile_height = 92
+        self._fr_last_profile_draw = 0.0
+        self._fr_last_center_time = 0.0
+        self._fr_skipping_crossing = False
 
         # Saved user profile (also used by the virtual rider)
         user_profile = settings.get("user_profile", {}) if isinstance(settings, dict) else {}
@@ -448,12 +452,15 @@ class DaumApp(tk.Tk):
         self.mapillary_status_var = tk.StringVar(value="Mapillary: load a GPX route and set access token to fetch street imagery.")
         self._mapillary_photo = None
         self._fr_mapillary_photo = None
-        self._mapillary_last_fetch_key: Optional[tuple] = None
-        self._mapillary_fetch_inflight = False
-        self._mapillary_last_image_path: Optional[str] = None
+        # Separate fetch state per pane: GPX and Free-Roam must never cancel or
+        # starve each other's Mapillary updates.
+        self._mapillary_state: dict[str, dict] = {
+            pane: {"key": None, "inflight": False, "gen": 0,
+                   "last_auto": 0.0, "image_path": None,
+                   "base_photo": None, "meta": None, "how": ""}
+            for pane in ("gpx", "free_roam")
+        }
         self._mapillary_queue: queue.Queue = queue.Queue()
-        self._mapillary_gen = 0
-        self._mapillary_last_auto_fetch_time = 0.0
         self._gpx_panes_in_split: Optional[bool] = None
 
         # IP-Radio (region-aware station list + external player)
@@ -1244,9 +1251,13 @@ class DaumApp(tk.Tk):
             bg="#10161d", fg=MUTED, justify="center", anchor="center",
         )
         self.mapillary_image_label.grid(row=0, column=0, sticky="nsew", padx=10, pady=(10, 4))
+        self.mapillary_image_label.bind(
+            "<Configure>", lambda _e: self._schedule_mapillary_redisplay("gpx")
+        )
         self.mapillary_status_label = tk.Label(
             mly_frame, textvariable=self.mapillary_status_var,
-            bg=PANEL, fg=MUTED, anchor="w", justify="left", font=("DejaVu Sans", 9),
+            bg=PANEL, fg=MUTED, anchor="nw", justify="left", font=("DejaVu Sans", 9),
+            wraplength=420, height=2,
         )
         self.mapillary_status_label.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 8))
 
@@ -1420,13 +1431,13 @@ class DaumApp(tk.Tk):
         top.grid(row=0, column=0, columnspan=2, sticky="ew", padx=12, pady=(12, 6))
         top.columnconfigure(3, weight=1)
         tk.Label(top, text="Start lat", bg=BG, fg=MUTED).grid(row=0, column=0, sticky="w")
-        ttk.Entry(top, textvariable=self.free_roam_lat_var, width=11).grid(
-            row=0, column=1, padx=(4, 8)
-        )
+        self.fr_lat_entry = ttk.Entry(top, textvariable=self.free_roam_lat_var, width=11)
+        self.fr_lat_entry.grid(row=0, column=1, padx=(4, 8))
+        self.fr_lat_entry.bind("<KeyRelease>", self._on_free_roam_coord_entry_edited)
         tk.Label(top, text="lon", bg=BG, fg=MUTED).grid(row=0, column=2, sticky="w")
-        ttk.Entry(top, textvariable=self.free_roam_lon_var, width=11).grid(
-            row=0, column=3, padx=(4, 8), sticky="w"
-        )
+        self.fr_lon_entry = ttk.Entry(top, textvariable=self.free_roam_lon_var, width=11)
+        self.fr_lon_entry.grid(row=0, column=3, padx=(4, 8), sticky="w")
+        self.fr_lon_entry.bind("<KeyRelease>", self._on_free_roam_coord_entry_edited)
         ttk.Button(top, text="Load OSM area", style="Accent.TButton",
                    command=self._load_free_roam_area_from_ui).grid(row=0, column=4, padx=(0, 6))
         ttk.Button(top, text="Reload OSM", command=self._reload_free_roam_area).grid(
@@ -1435,15 +1446,17 @@ class DaumApp(tk.Tk):
         ttk.Button(top, text="Center map", command=self._center_free_roam_map).grid(
             row=0, column=6, padx=(0, 6)
         )
+        ttk.Button(top, text="Use GPX start",
+                   command=self._use_gpx_start_for_free_roam).grid(row=0, column=7, padx=(0, 6))
         self.fr_color_button = tk.Button(
             top, text="  ", bg=self.route_color_var.get(), activebackground=self.route_color_var.get(),
             relief="groove", bd=1, width=3, command=self._on_choose_route_color,
         )
-        self.fr_color_button.grid(row=0, column=7, padx=(0, 4))
-        tk.Label(top, text="Route color", bg=BG, fg=MUTED).grid(row=0, column=8, sticky="w")
+        self.fr_color_button.grid(row=0, column=8, padx=(0, 4))
+        tk.Label(top, text="Route color", bg=BG, fg=MUTED).grid(row=0, column=9, sticky="w")
 
         opts = tk.Frame(top, bg=BG)
-        opts.grid(row=1, column=0, columnspan=9, sticky="w", pady=(6, 0))
+        opts.grid(row=1, column=0, columnspan=10, sticky="w", pady=(6, 0))
         tk.Label(opts, text="OSM (Hz)", bg=BG, fg=MUTED).pack(side="left", padx=(0, 4))
         refresh_combo = ttk.Combobox(
             opts, textvariable=self.gpx_map_refresh_var,
@@ -1478,23 +1491,28 @@ class DaumApp(tk.Tk):
         body.columnconfigure(0, weight=1)
         body.rowconfigure(0, weight=1)
 
-        # Split view (OSM + Mapillary), equal columns, same as GPX Split view.
-        split = tk.Frame(body, bg=BG)
+        # Same structure as the GPX Split view: equal OSM + Mapillary columns
+        # above a full-width live rider data panel spanning both panes.
+        left = tk.Frame(body, bg=BG)
+        left.grid(row=0, column=0, sticky="nsew")
+        left.columnconfigure(0, weight=1)
+        left.rowconfigure(0, weight=1)
+        split = tk.Frame(left, bg=BG)
         split.grid(row=0, column=0, sticky="nsew")
         split.columnconfigure(0, weight=1, uniform="frsplit")
         split.columnconfigure(1, weight=1, uniform="frsplit")
         split.rowconfigure(0, weight=1)
-        left = tk.Frame(split, bg=BG)
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
-        left.columnconfigure(0, weight=1)
-        left.rowconfigure(0, weight=1)
+        map_col = tk.Frame(split, bg=BG)
+        map_col.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
+        map_col.columnconfigure(0, weight=1)
+        map_col.rowconfigure(0, weight=1)
         right = tk.Frame(split, bg=BG)
         right.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
         right.columnconfigure(0, weight=1)
         right.rowconfigure(0, weight=1)
 
         # OSM pane
-        map_bar = tk.Frame(left, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
+        map_bar = tk.Frame(map_col, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
         map_bar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         map_bar.columnconfigure(7, weight=1)
         ttk.Button(map_bar, text="Download map section",
@@ -1514,7 +1532,7 @@ class DaumApp(tk.Tk):
         tk.Label(map_bar, textvariable=self.gpx_map_cache_var, bg=PANEL, fg=MUTED,
                  anchor="w").grid(row=0, column=4, columnspan=4, sticky="ew", padx=(4, 8))
 
-        map_frame = tk.Frame(left, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
+        map_frame = tk.Frame(map_col, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
         map_frame.grid(row=1, column=0, sticky="nsew")
         map_frame.columnconfigure(0, weight=1)
         map_frame.rowconfigure(0, weight=1)
@@ -1544,7 +1562,7 @@ class DaumApp(tk.Tk):
         tk.Label(
             map_frame,
             text="Drag to pan, wheel to zoom. Right-click to set start or load OSM here. "
-                 "Numbered badges show clockwise crossing choices.",
+                 "Only the next junction visible on this map shows numbered crossing choices.",
             bg=PANEL, fg=MUTED, anchor="w", justify="left", font=("DejaVu Sans", 8),
         ).grid(row=2, column=0, sticky="ew", padx=10, pady=(0, 8))
 
@@ -1587,10 +1605,14 @@ class DaumApp(tk.Tk):
             bg="#10161d", fg=MUTED, justify="center", anchor="center",
         )
         self.fr_mapillary_image_label.grid(row=0, column=0, sticky="nsew", padx=10, pady=(10, 4))
+        self.fr_mapillary_image_label.bind(
+            "<Configure>", lambda _e: self._schedule_mapillary_redisplay("free_roam")
+        )
         self.fr_mapillary_status_var = tk.StringVar(value="Mapillary: waiting for position")
         tk.Label(
             mly_frame, textvariable=self.fr_mapillary_status_var,
-            bg=PANEL, fg=MUTED, anchor="w", justify="left", font=("DejaVu Sans", 9),
+            bg=PANEL, fg=MUTED, anchor="nw", justify="left", font=("DejaVu Sans", 9),
+            wraplength=360, height=2,
         ).grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 8))
 
         # Compact stats panel (same layout as GPX Split view)
@@ -1635,7 +1657,7 @@ class DaumApp(tk.Tk):
         self.fr_mini_profile.bind(
             "<Configure>", lambda _e: self._draw_free_roam_profile()
         )
-        stats.bind("<Configure>", lambda _e: self._on_free_roam_stats_configure())
+        stats.bind("<Configure>", self._schedule_free_roam_stats_configure)
 
         # Right column: webcam, crossing choices, controls
         column = tk.Frame(body, bg=BG, width=340)
@@ -1669,8 +1691,9 @@ class DaumApp(tk.Tk):
         self.fr_crossing_buttons_frame.pack(fill="x")
         tk.Label(
             sec,
-            text="Approaching a junction: press 1, 2, ... for the numbered ways "
-                 "(clockwise starting from your current way) or 0 to turn around.",
+            text="Only the next junction directly ahead and visible on the map is "
+                 "numbered: press 1, 2, ... for the ways clockwise from your current "
+                 "way, or 0 to turn around. Off-screen junctions are ignored.",
             bg=PANEL, fg=MUTED, wraplength=300, justify="left", font=("DejaVu Sans", 8),
         ).pack(fill="x", pady=(8, 0))
 
@@ -1799,14 +1822,81 @@ class DaumApp(tk.Tk):
         self._draw_free_roam_map(force_full=True)
 
     # ---------------------------------------------------- free-roam OSM data
+    def _gpx_start_coords(self) -> Optional[tuple[float, float]]:
+        """Current/start point of the GPX route loaded in the GPX route tab."""
+        route = getattr(self, "gpx_route", None)
+        if route is None or not getattr(route, "points", None):
+            return None
+        try:
+            point = route.point_at_distance(float(getattr(self, "gpx_distance_m", 0.0)))
+        except Exception:
+            point = None
+        if point is None:
+            point = route.points[0]
+        return float(point.lat), float(point.lon)
+
+    def _on_free_roam_coord_entry_edited(self, _event=None) -> None:
+        self._fr_coords_auto_from_gpx = False
+
+    def _sync_free_roam_coords_from_gpx(self, force: bool = False) -> None:
+        """Use the loaded GPX route point as Free-Roam start unless edited."""
+        coords = self._gpx_start_coords()
+        if coords is None:
+            return
+        cur_lat = self.free_roam_lat_var.get().strip()
+        cur_lon = self.free_roam_lon_var.get().strip()
+        auto = bool(getattr(self, "_fr_coords_auto_from_gpx", False))
+        if not force and not auto and cur_lat and cur_lon:
+            return  # user entered custom coordinates
+        if not force and auto and cur_lat and cur_lon:
+            try:
+                if abs(float(cur_lat) - coords[0]) < 1e-6 and abs(float(cur_lon) - coords[1]) < 1e-6:
+                    return
+            except ValueError:
+                pass
+        self.free_roam_lat_var.set(f"{coords[0]:.6f}")
+        self.free_roam_lon_var.set(f"{coords[1]:.6f}")
+        self._fr_coords_auto_from_gpx = True
+
+    def _use_gpx_start_for_free_roam(self) -> None:
+        """Fill the Free-Roam start from the loaded GPX route and load its OSM area."""
+        coords = self._gpx_start_coords()
+        if coords is None:
+            messagebox.showinfo(
+                "Free-Roam",
+                "Load a GPX track in the GPX route tab first (or enter lat/lon manually).",
+            )
+            return
+        if self.free_roam_running:
+            messagebox.showinfo("Free-Roam", "Stop the running Free-Roam ride first.")
+            return
+        self._fr_start_point = None
+        self.free_roam_lat_var.set(f"{coords[0]:.6f}")
+        self.free_roam_lon_var.set(f"{coords[1]:.6f}")
+        self._fr_coords_auto_from_gpx = True
+        self.free_roam_center = coords
+        self._fr_map_render_key = None
+        self._log(
+            f"Free-Roam start taken from GPX route at {coords[0]:.5f}, {coords[1]:.5f}.",
+            "ok",
+        )
+        self._load_free_roam_area(coords[0], coords[1])
+
     def _autoload_free_roam_position(self) -> None:
         if self.free_roam_lat_var.get().strip() and self.free_roam_lon_var.get().strip():
             return
-        coords = self._current_map_position()
-        if coords is None:
+        # Prefer the GPX route point (it is the natural start for Free-Roam);
+        # otherwise fall back to the current map center.
+        coords = self._gpx_start_coords()
+        if coords is not None:
+            self._sync_free_roam_coords_from_gpx(force=True)
             return
-        self.free_roam_lat_var.set(f"{coords[0]:.6f}")
-        self.free_roam_lon_var.set(f"{coords[1]:.6f}")
+        current = self._current_map_position()
+        if current is None:
+            return
+        self.free_roam_lat_var.set(f"{current[0]:.6f}")
+        self.free_roam_lon_var.set(f"{current[1]:.6f}")
+        self._fr_coords_auto_from_gpx = True
 
     def _free_roam_coords_from_ui(self) -> Optional[tuple[float, float]]:
         try:
@@ -1816,6 +1906,9 @@ class DaumApp(tk.Tk):
                 return lat, lon
         except (TypeError, ValueError):
             pass
+        coords = self._gpx_start_coords()
+        if coords is not None:
+            return coords
         coords = self._current_map_position()
         return (coords[0], coords[1]) if coords else None
 
@@ -1844,6 +1937,7 @@ class DaumApp(tk.Tk):
             return
         self.free_roam_lat_var.set(f"{latlon[0]:.6f}")
         self.free_roam_lon_var.set(f"{latlon[1]:.6f}")
+        self._fr_coords_auto_from_gpx = False
         self._fr_start_point = latlon
         self._load_free_roam_area(*latlon)
 
@@ -1999,8 +2093,8 @@ class DaumApp(tk.Tk):
     # ------------------------------------------------- free-roam map drawing
     def _draw_free_roam_map(self, force_full: bool = False) -> None:
         canvas = getattr(self, "fr_map_canvas", None)
-        if canvas is None:
-            return
+        if canvas is None or not self._free_roam_tab_selected():
+            return  # hidden tab: no needless redraws; tab change redraws it
         w = max(320, int(canvas.winfo_width()))
         h = max(220, int(canvas.winfo_height()))
         net = self.free_roam_network
@@ -2072,10 +2166,15 @@ class DaumApp(tk.Tk):
         canvas.delete("fr_live")
         ride = self.free_roam_ride
         if ride is not None:
-            # Travelled path
+            # Travelled path (decimated for very long rides so redraws stay fast)
             coords = []
-            for s in ride.samples:
+            samples = ride.samples
+            step = max(1, len(samples) // 1500)
+            for s in samples[::step]:
                 x, y = to_canvas(s.lat, s.lon)
+                coords.extend((x, y))
+            if samples and step > 1:
+                x, y = to_canvas(samples[-1].lat, samples[-1].lon)
                 coords.extend((x, y))
             if len(coords) >= 4:
                 canvas.create_line(*coords, fill="#c62b2b", width=3, smooth=False,
@@ -2094,9 +2193,12 @@ class DaumApp(tk.Tk):
                     canvas.create_line(*wcoords, fill=color, width=4, smooth=False,
                                        tags="fr_live")
 
-            # Crossing badges: 1..N clockwise from current heading, 0 = turn around
+            # Crossing badges: only the next junction ahead, and only while it
+            # is visible in the current map view. 1..N are clockwise options,
+            # 0 = turn around.
             crossing = ride.crossing
-            if crossing is not None and ride.waiting:
+            if (crossing is not None and ride.waiting
+                    and self._fr_node_visible(crossing.node_id)):
                 node = net.nodes.get(crossing.node_id)
                 if node is not None:
                     nx, ny = to_canvas(node.lat, node.lon)
@@ -2128,8 +2230,8 @@ class DaumApp(tk.Tk):
                                            fill="white", font=("DejaVu Sans", 9),
                                            tags="fr_live")
 
-            # Live position marker
-            p = ride.position(window_m=self._grade_window_m())
+            # Live position marker (no grade recomputation during drawing)
+            p = ride.position(with_grade=False)
             x, y = to_canvas(p.lat, p.lon)
             canvas.create_line(x - 10, y, x + 10, y, fill=RED, width=2, tags="fr_live")
             canvas.create_line(x, y - 10, x, y + 10, fill=RED, width=2, tags="fr_live")
@@ -2137,11 +2239,18 @@ class DaumApp(tk.Tk):
                                tags="fr_live")
             canvas.create_oval(x - 3, y - 3, x + 3, y + 3, fill=RED, outline="white",
                                tags="fr_live")
-            label = f"{ride.traveled_m/1000:.2f} km  {p.ele:.0f} m  {p.grade_pct:+.1f}%"
+            last_grade = float(getattr(self, "_fr_last_grade_pct", 0.0))
+            label = f"{ride.traveled_m/1000:.2f} km  {p.ele:.0f} m  {last_grade:+.1f}%"
             canvas.create_rectangle(x + 8, y - 20, x + 8 + 8 * len(label), y - 4,
                                     fill="#111827", outline="", tags="fr_live")
             canvas.create_text(x + 10, y - 12, text=label, anchor="w", fill="white",
                                font=("DejaVu Sans", 8, "bold"), tags="fr_live")
+            # If the junction left the visible map area, ignore the crossing.
+            if self._enforce_free_roam_crossing_visibility():
+                try:
+                    self.after_idle(self._draw_free_roam_map)
+                except Exception:
+                    pass
 
     def _on_fr_map_press(self, event) -> None:
         self._gpx_map_drag_last = (int(event.x), int(event.y))
@@ -2237,6 +2346,7 @@ class DaumApp(tk.Tk):
             )
             return
         self._fr_start_point = latlon
+        self._fr_coords_auto_from_gpx = False
         self.free_roam_lat_var.set(f"{latlon[0]:.6f}")
         self.free_roam_lon_var.set(f"{latlon[1]:.6f}")
         self.free_roam_center = latlon
@@ -2289,7 +2399,10 @@ class DaumApp(tk.Tk):
             )
             return
         try:
-            ride = FreeRoamRide(net, start[0], start[1])
+            # Only the single next junction directly ahead that is visible in
+            # the current OSM map view may trigger crossing choices.
+            ride = FreeRoamRide(net, start[0], start[1],
+                                crossing_visible=self._fr_node_visible)
         except Exception as exc:
             messagebox.showerror("Free-Roam", str(exc))
             return
@@ -2299,6 +2412,9 @@ class DaumApp(tk.Tk):
         self.free_roam_paused = False
         self._fr_last_traveled_m = 0.0
         self._fr_last_frame_time = time.monotonic()
+        self._fr_last_profile_draw = 0.0
+        self._fr_last_center_time = 0.0
+        self._fr_last_grade_pct = 0.0
         self._fr_start_distance_km = 0.0 if self.virtual_mode else (
             float(self.last_data.distance_km) if self.last_data else 0.0
         )
@@ -2306,8 +2422,7 @@ class DaumApp(tk.Tk):
         self.free_roam_last_apply_time = 0.0
         self._filtered_speed_kmh = None
         self._speed_filter_time = None
-        self._mapillary_last_fetch_key = None
-        self._mapillary_gen += 1
+        self._mly_reset("free_roam")
         self._fr_virtual_started = False
         self._fr_recorder_started = False
         self.fr_pause_button.config(text="Pause")
@@ -2384,6 +2499,13 @@ class DaumApp(tk.Tk):
         now = time.monotonic()
         dt = 0.0 if self._fr_last_frame_time is None else max(0.0, now - self._fr_last_frame_time)
         self._fr_last_frame_time = now
+        # A waiting crossing whose junction is no longer visible on the map
+        # view is ignored; the ride simply continues along the current way.
+        if ride.waiting and (
+            ride.crossing is None or not self._fr_node_visible(ride.crossing.node_id)
+        ):
+            ride.skip_crossing()
+            self._update_free_roam_crossing_ui()
         grade = ride.grade_pct(self._grade_window_m())
         was_waiting = ride.waiting
         if not ride.waiting:
@@ -2402,17 +2524,95 @@ class DaumApp(tk.Tk):
             self.free_roam_last_applied_watts = watts
         else:
             self._apply_free_roam_target(force=False)
-        point = ride.position(window_m=self._grade_window_m())
+        # Keep the ride state machine advancing even when another main tab is
+        # visible, but only touch the (hidden) Free-Roam widgets while shown.
+        if not self._free_roam_tab_selected():
+            return
+        # Reuse the grade already computed for this frame instead of running
+        # the Gaussian profile walk again in position().
+        point = ride.position(with_grade=False)
+        point.grade_pct = grade
         self._refresh_free_roam_info(point)
         self._refresh_free_roam_live_values(point)
-        self._draw_free_roam_profile()
-        self._draw_free_roam_map()
+        if now - self._fr_last_profile_draw >= 0.25:
+            self._fr_last_profile_draw = now
+            self._draw_free_roam_profile()
         self._maybe_update_mapillary(point, pane="free_roam")
         self._maybe_center_free_roam_on_position(point)
+        # The OSM map itself is redrawn by the periodic OSM refresh timer
+        # (_redraw_gpx_map); no synchronous canvas redraw per data frame.
 
-    def _maybe_center_free_roam_on_position(self, point) -> None:
+    def _fr_node_visible(self, node_id: int) -> bool:
+        """True if the OSM node lies inside the currently displayed Free-Roam map."""
+        ride = self.free_roam_ride
+        net = ride.network if ride is not None else self.free_roam_network
+        canvas = getattr(self, "fr_map_canvas", None)
+        view = getattr(self, "_fr_map_view", None)
+        if net is None or canvas is None or not view:
+            return False
+        try:
+            if not canvas.winfo_ismapped():
+                return False
+            node = net.nodes.get(int(node_id))
+            if node is None:
+                return False
+            zoom = int(view["zoom"])
+            px, py = latlon_to_pixel(node.lat, node.lon, zoom)
+            x = px - float(view["view_min_px"])
+            y = py - float(view["view_min_py"])
+            w = float(view["width"])
+            h = float(view["height"])
+        except Exception:
+            return False
+        margin = 12.0
+        return margin <= x <= w - margin and margin <= y <= h - margin
+
+    def _maybe_update_crossing_visibility_later(self) -> None:
+        def check() -> None:
+            ride = self.free_roam_ride
+            if ride is not None and ride.waiting and self._free_roam_tab_selected():
+                if self._enforce_free_roam_crossing_visibility():
+                    self._draw_free_roam_map()
+        try:
+            self.after(80, check)
+        except Exception:
+            pass
+
+    def _enforce_free_roam_crossing_visibility(self) -> bool:
+        """Ignore a waiting crossing if its junction left the visible map view."""
+        ride = self.free_roam_ride
+        if ride is None or not ride.waiting or ride.crossing is None:
+            return False
+        canvas = getattr(self, "fr_map_canvas", None)
+        if canvas is None or not canvas.winfo_ismapped():
+            return False  # not yet laid out / tab hidden: decide once visible
+        if self._fr_node_visible(ride.crossing.node_id):
+            return False
+        if getattr(self, "_fr_skipping_crossing", False):
+            return False
+        self._fr_skipping_crossing = True
+        try:
+            skipped = ride.skip_crossing()
+        finally:
+            self._fr_skipping_crossing = False
+        if not skipped:
+            return False
+        if not self.virtual_mode and self.free_roam_running and not self.free_roam_paused:
+            self._apply_free_roam_target(force=True)
+        self._update_free_roam_crossing_ui()
+        self._refresh_free_roam_info()
+        self._refresh_free_roam_live_values()
+        self._log("Free-Roam crossing ignored: junction is not visible on the map view.")
+        return True
+
+    def _maybe_center_free_roam_on_position(self, point, force: bool = False) -> None:
         if point is None or not bool(getattr(self, "gpx_center_map_var", None) and
                                     self.gpx_center_map_var.get()):
+            return
+        if not self._free_roam_tab_selected():
+            return
+        now = time.monotonic()
+        if not force and now - getattr(self, "_fr_last_center_time", 0.0) < 1.0:
             return
         params = self._free_roam_map_params()
         if params is None:
@@ -2422,7 +2622,7 @@ class DaumApp(tk.Tk):
         if view is None:
             return
         cx_px, cy_px = latlon_to_pixel(point.lat, point.lon, zoom)
-        if not is_off_center(
+        if not force and not is_off_center(
             point.lat, point.lon, zoom,
             float(view["view_min_px"]), float(view["view_min_py"]),
             w, h, threshold=0.10,
@@ -2435,6 +2635,7 @@ class DaumApp(tk.Tk):
             zoom,
         )
         self._fr_map_render_key = None
+        self._fr_last_center_time = now
 
     def _pause_resume_free_roam(self) -> None:
         if not self.free_roam_running:
@@ -2592,6 +2793,7 @@ class DaumApp(tk.Tk):
             return
         if point is None:
             point = ride.position(window_m=self._grade_window_m())
+        self._fr_last_grade_pct = float(point.grade_pct)
         way = ride.network.ways.get(ride.way_id)
         highway = way.highway if way else "-"
         name = (way.name or highway) if way else "-"
@@ -2639,9 +2841,12 @@ class DaumApp(tk.Tk):
         if ride is not None:
             if point is None:
                 point = ride.position(window_m=self._grade_window_m())
+            if point is not None:
+                self._fr_last_grade_pct = float(point.grade_pct)
             self._update_resistance_calculation(
                 point=point,
                 speed=float(data.speed_kmh) if (self.virtual_mode and data is not None) else None,
+                grade_pct=float(point.grade_pct) if point is not None else 0.0,
             )
         self._fit_free_roam_live_font()
 
@@ -2657,7 +2862,12 @@ class DaumApp(tk.Tk):
             stats_w = 600
         profile_w = canvas.winfo_width() if canvas is not None and canvas.winfo_ismapped() else 0
         budget = max(120, stats_w - (profile_w + 12 if profile_w > 10 else 0) - 12)
-        self._choose_font_size(font, [label.cget("text")], budget, 26, 9)
+        text = str(label.cget("text"))
+        key = (text, budget, stats_w)
+        if key == getattr(self, "_fr_live_fit_key", None):
+            return
+        self._fr_live_fit_key = key
+        self._choose_font_size(font, [text], budget, 26, 9)
 
     def _draw_free_roam_profile(self) -> None:
         canvas = getattr(self, "fr_mini_profile", None)
@@ -3583,7 +3793,9 @@ class DaumApp(tk.Tk):
             self._update_free_roam_from_data(data)
         self._update_tiles(data)
         self._refresh_gpx_live_values()
-        if self.free_roam_ride is not None:
+        if (self.free_roam_ride is not None and self._free_roam_tab_selected()
+                and not (self.free_roam_running and not self.free_roam_paused)):
+            # Running rides already refreshed the readouts in _update_free_roam_from_data.
             self._refresh_free_roam_live_values()
         # Chart timestamps are wall-clock values so the x-axis labels are
         # meaningful (monotonic values are relative to boot, not to 1970).
@@ -4469,8 +4681,10 @@ class DaumApp(tk.Tk):
         self._refresh_gpx_info()
         self._redraw_gpx_route()
         self._draw_gpx_map()
+        # The GPX track also provides the Free-Roam starting point.
+        self._sync_free_roam_coords_from_gpx()
         # After loading a route, fetch Mapillary for the current/start position immediately.
-        self._mapillary_last_fetch_key = None
+        self._mly_reset("gpx")
         self._maybe_update_mapillary(force=bool(self.mapillary_auto_var.get()))
 
     def _save_gpx_autoload_setting(self) -> None:
@@ -4720,10 +4934,12 @@ class DaumApp(tk.Tk):
         self.gpx_last_applied_watts = None
         self._map_render_key = None
         self.gpx_map_center = None
-        self._mapillary_last_fetch_key = None
-        self._mapillary_gen += 1
-        self._mapillary_queue = queue.Queue()
+        self._mly_reset("gpx")
         self._mapillary_photo = None
+        if getattr(self, "_fr_coords_auto_from_gpx", False):
+            self.free_roam_lat_var.set("")
+            self.free_roam_lon_var.set("")
+            self._fr_coords_auto_from_gpx = False
         self.gpx_file_var.set("No GPX loaded")
         self.gpx_name_var.set("-")
         self.gpx_status_var.set("No GPX route loaded")
@@ -4997,7 +5213,8 @@ class DaumApp(tk.Tk):
         )
         self._on_gpx_stats_configure()
 
-    def _update_resistance_calculation(self, point=None, speed: Optional[float] = None) -> None:
+    def _update_resistance_calculation(self, point=None, speed: Optional[float] = None,
+                                       grade_pct: Optional[float] = None) -> None:
         """Live formula result with m, v (gear * cadence) and p in User data."""
         var = getattr(self, "resistance_calc_var", None)
         if var is None:
@@ -5009,7 +5226,11 @@ class DaumApp(tk.Tk):
         v = self._computed_speed_kmh() if speed is None else float(speed)
         mass = self._rider_params()["weight_kg"]
         grade = 0.0
-        if route is not None:
+        if grade_pct is not None:
+            # Free-Roam (or any caller with an explicit grade): do not mix in
+            # the GPX route grade even if a GPX track is also loaded.
+            grade = float(grade_pct)
+        elif route is not None:
             if point is None:
                 point = route.point_at_distance(self.gpx_distance_m)
             if point is not None:
@@ -5184,7 +5405,7 @@ class DaumApp(tk.Tk):
         self.gpx_status_var.set(status)
         self.virtual_ride_status_var.set(status)
         self.gpx_pause_button.config(text="Pause")
-        self._mapillary_last_fetch_key = None
+        self._mly_reset("gpx")
         self._log(
             f"Virtual ride started ({direction}): {route.name} at "
             f"{start_m/1000:.2f} km, {self.target_watts} W",
@@ -5366,15 +5587,41 @@ class DaumApp(tk.Tk):
     @staticmethod
     def _choose_font_size(font, lines: list[str], max_px: int,
                           max_size: int, min_size: int) -> int:
-        """Configure ``font`` to the largest size whose lines fit in ``max_px``."""
+        """Configure ``font`` to the largest size whose lines fit in ``max_px``.
+
+        Starts from the current size so the common case (text still fits at the
+        current size) performs no font reconfiguration at all.  Repeatedly
+        stepping through every size on each update caused Tk <Configure> storms.
+        """
         if max_px <= 0:
-            font.configure(size=min_size)
+            if int(font.cget("size")) != min_size:
+                font.configure(size=min_size)
             return min_size
-        for size in range(max_size, min_size - 1, -1):
+        try:
+            current = int(font.cget("size"))
+        except Exception:
+            current = min_size
+        current = max(min_size, min(max_size, abs(current) or min_size))
+        if int(font.cget("size")) != current:
+            font.configure(size=current)
+        fits = all(font.measure(line) <= max_px for line in lines)
+        if fits:
+            best = current
+            for size in range(current + 1, max_size + 1):
+                font.configure(size=size)
+                if all(font.measure(line) <= max_px for line in lines):
+                    best = size
+                else:
+                    break
+            if int(font.cget("size")) != best:
+                font.configure(size=best)
+            return best
+        for size in range(current - 1, min_size - 1, -1):
             font.configure(size=size)
             if all(font.measure(line) <= max_px for line in lines):
                 return size
-        font.configure(size=min_size)
+        if int(font.cget("size")) != min_size:
+            font.configure(size=min_size)
         return min_size
 
     @staticmethod
@@ -5423,6 +5670,23 @@ class DaumApp(tk.Tk):
         self._on_gpx_stats_configure()
         self._on_free_roam_stats_configure()
 
+    def _schedule_free_roam_stats_configure(self, _event=None) -> None:
+        """Debounce <Configure> so font fitting cannot re-trigger itself in a loop."""
+        after_id = getattr(self, "_fr_stats_after_id", None)
+        if after_id:
+            try:
+                self.after_cancel(after_id)
+            except Exception:
+                pass
+        try:
+            self._fr_stats_after_id = self.after(40, self._run_free_roam_stats_configure)
+        except Exception:
+            self._fr_stats_after_id = None
+
+    def _run_free_roam_stats_configure(self) -> None:
+        self._fr_stats_after_id = None
+        self._on_free_roam_stats_configure()
+
     def _on_free_roam_stats_configure(self, event=None) -> None:
         """Fit POWER/DIST/SPEED on one row, route info on two, map >= 1/3 height."""
         stats = getattr(self, "fr_stats_frame", None)
@@ -5460,7 +5724,8 @@ class DaumApp(tk.Tk):
             stats_w - 28, 22, 8,
         )
         hr_size = min(hr_size, live_size + 2)
-        hr_font.configure(size=hr_size)
+        if int(hr_font.cget("size")) != hr_size:
+            hr_font.configure(size=hr_size)
 
         full_info = getattr(self, "_fr_info_text", info_label.cget("text"))
         lines = full_info.splitlines()[:2]
@@ -5468,7 +5733,9 @@ class DaumApp(tk.Tk):
             lines.append("")
         info_size = self._choose_font_size(info_font, lines, stats_w - 28, 9, 7)
         lines = [self._elide_to_width(info_font, ln, stats_w - 28) for ln in lines]
-        info_label.config(text="\n".join(lines))
+        info_text = "\n".join(lines)
+        if str(info_label.cget("text")) != info_text:
+            info_label.config(text=info_text)
 
         fixed_h = 40
         profile_h = 64
@@ -5545,7 +5812,8 @@ class DaumApp(tk.Tk):
             hr_budget, 22, 8,
         )
         hr_size = min(hr_size, live_size + 2)
-        hr_font.configure(size=hr_size)
+        if int(hr_font.cget("size")) != hr_size:
+            hr_font.configure(size=hr_size)
 
         # Route / progress: exactly two compact rows, fitted to the panel width.
         full_info = getattr(self, "_gpx_info_text", info_label.cget("text"))
@@ -5554,7 +5822,9 @@ class DaumApp(tk.Tk):
             lines.append("")
         info_size = self._choose_font_size(info_font, lines, stats_w - 28, 9, 7)
         lines = [self._elide_to_width(info_font, ln, stats_w - 28) for ln in lines]
-        info_label.config(text="\n".join(lines))
+        info_text = "\n".join(lines)
+        if str(info_label.cget("text")) != info_text:
+            info_label.config(text=info_text)
 
         # Step down lower-panel fonts / profile height until the map panes are
         # at least one third of the application window height.
@@ -5723,6 +5993,11 @@ class DaumApp(tk.Tk):
         if bool(getattr(self, "gpx_center_map_var", None) and self.gpx_center_map_var.get()):
             self._maybe_center_map_on_position(self._current_gpx_position(), force=True)
             self._draw_gpx_map()
+            if self.free_roam_ride is not None and self._free_roam_tab_selected():
+                self._maybe_center_free_roam_on_position(
+                    self._free_roam_position(), force=True
+                )
+                self._draw_free_roam_map()
 
     def _maybe_center_map_on_position(self, point, force: bool = False) -> None:
         """Recenter the OSM view when the rider drifts >10% off center.
@@ -5952,7 +6227,8 @@ class DaumApp(tk.Tk):
         self._schedule_gpx_map_redraw()
 
     def _on_mapillary_refresh_changed(self, _event=None) -> None:
-        self._mapillary_last_auto_fetch_time = 0.0
+        for pane in self._mapillary_state:
+            self._mly_state(pane)["last_auto"] = 0.0
         self._save_gpx_autoload_setting()
 
     def _on_auto_tile_download_changed(self, _event=None) -> None:
@@ -6274,7 +6550,8 @@ class DaumApp(tk.Tk):
         self._refresh_gpx_info(point)
         self._redraw_gpx_route()
         self._draw_gpx_map(force_full=True)
-        self._mapillary_last_fetch_key = None
+        self._sync_free_roam_coords_from_gpx()
+        self._mly_reset("gpx")
         self._maybe_update_mapillary(point, force=True)
         if log:
             self._log(f"GPX start/current point set to {distance_m/1000:.3f} km.", "ok")
@@ -6320,10 +6597,77 @@ class DaumApp(tk.Tk):
         self._refresh_gpx_info()
         self._redraw_gpx_route()
         self._draw_gpx_map(force_full=True)
-        self._mapillary_last_fetch_key = None
+        self._sync_free_roam_coords_from_gpx()
+        self._mly_reset("gpx")
         self._maybe_update_mapillary(force=True)
 
     # ---------------------------------------------------------------- Mapillary
+    def _mly_state(self, pane: str) -> dict:
+        return self._mapillary_state.setdefault(
+            pane, {"key": None, "inflight": False, "gen": 0,
+                   "last_auto": 0.0, "image_path": None,
+                   "base_photo": None, "meta": None, "how": ""}
+        )
+
+    def _mly_reset(self, pane: str) -> None:
+        """Invalidate a pane's in-flight Mapillary fetch and rate-limit state."""
+        st = self._mly_state(pane)
+        st["key"] = None
+        st["gen"] += 1
+        st["inflight"] = False
+        st["last_auto"] = 0.0
+
+    @staticmethod
+    def _mly_label_for(root, pane: str):
+        return getattr(
+            root, "fr_mapillary_image_label" if pane == "free_roam" else "mapillary_image_label",
+            None,
+        )
+
+    def _mly_status_var(self, pane: str):
+        return getattr(
+            self, "fr_mapillary_status_var" if pane == "free_roam" else "mapillary_status_var",
+            None,
+        )
+
+    def _mapillary_target_box(self, pane: str) -> tuple[int, int]:
+        """Pixel box available for the Mapillary image in the selected pane."""
+        label = self._mly_label_for(self, pane)
+        w = h = 0
+        if label is not None:
+            try:
+                w, h = label.winfo_width(), label.winfo_height()
+            except Exception:
+                w = h = 0
+        if w <= 20 or h <= 20:
+            win_w = max(640, int(self.winfo_width() or 1000))
+            win_h = max(480, int(self.winfo_height() or 700))
+            w = max(240, int((win_w - 360) * 0.46))
+            h = max(180, int(win_h * 0.40))
+        return max(120, min(1400, w)), max(90, min(1000, h))
+
+    @staticmethod
+    def _prepare_mapillary_bytes(data: bytes, box_w: int, box_h: int) -> tuple[Optional[bytes], str]:
+        """Decode + downscale a JPEG in a worker thread (never on the Tk thread)."""
+        try:
+            from PIL import Image  # optional
+            with Image.open(io.BytesIO(data)) as im:
+                im = im.convert("RGB")
+                scale = min(box_w / max(1, im.width), box_h / max(1, im.height), 1.0)
+                if scale < 0.995:
+                    nw = max(1, int(round(im.width * scale)))
+                    nh = max(1, int(round(im.height * scale)))
+                    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BILINEAR)
+                    im = im.resize((nw, nh), resample)
+                out = io.BytesIO()
+                im.save(out, format="PNG")
+                return out.getvalue(), "Pillow"
+        except ImportError:
+            pass
+        except Exception:
+            pass
+        return jpeg_to_tk_compatible_bytes(data)
+
     def _save_mapillary_settings(self) -> None:
         try:
             radius = max(10, min(500, int(self.mapillary_radius_var.get())))
@@ -6340,41 +6684,51 @@ class DaumApp(tk.Tk):
                 }
             })
             self.mapillary_status_var.set("Mapillary settings saved (token stored in config).")
-            self._mapillary_last_fetch_key = None
-            # After token/config is set, auto-fetch for the active position.
+            self._mly_reset("gpx")
+            self._mly_reset("free_roam")
+            # After token/config is set, fetch for the active positions (both
+            # panes have independent fetch state, so neither cancels the other).
             if token:
                 if self.gpx_route is not None:
                     self._maybe_update_mapillary(force=True, pane="gpx")
-                elif self._free_roam_position() is not None:
+                if self._free_roam_position() is not None:
                     self._maybe_update_mapillary(force=True, pane="free_roam")
-                else:
+                elif self.fr_mapillary_status_var is not None:
                     self.fr_mapillary_status_var.set(
-                        "Mapillary: load an OSM area to fetch live imagery."
+                        "Mapillary: load an OSM area and start a ride to fetch live imagery."
                     )
         except Exception as exc:
             self.mapillary_status_var.set(f"Could not save Mapillary settings: {exc}")
 
     def _force_fetch_mapillary(self) -> None:
-        self._mapillary_last_fetch_key = None
-        self._maybe_update_mapillary(force=True)
+        self._mly_reset("gpx")
+        self._maybe_update_mapillary(force=True, pane="gpx")
 
     def _force_fetch_free_roam_mapillary(self) -> None:
-        self._mapillary_last_fetch_key = None
+        self._mly_reset("free_roam")
         self._maybe_update_mapillary(force=True, pane="free_roam")
 
     def _maybe_update_mapillary(self, point=None, force: bool = False,
                                 pane: str = "gpx") -> None:
         is_fr = pane == "free_roam"
-        status_var = getattr(
-            self, "fr_mapillary_status_var" if is_fr else "mapillary_status_var", None
-        )
+        status_var = self._mly_status_var(pane)
         if status_var is None:
             return
         if is_fr:
-            if point is None:
-                point = self._free_roam_position()
             ride = self.free_roam_ride
+            if point is None and ride is not None:
+                point = self._free_roam_position()
+            if point is None:
+                # Before/after a ride: use the Free-Roam map center (or the
+                # start coordinates) so imagery is available while browsing.
+                coords = self.free_roam_center or self._free_roam_coords_from_ui()
+                if coords is not None:
+                    point = GpxPoint(lat=float(coords[0]), lon=float(coords[1]), ele=0.0)
             heading = ride.heading_deg() if ride is not None else None
+            # Only refresh the pane while the Free-Roam tab is visible: a
+            # hidden canvas should not trigger network requests/redraws.
+            if not self._free_roam_tab_selected():
+                return
         else:
             route = self.gpx_route
             if route is None:
@@ -6385,6 +6739,7 @@ class DaumApp(tk.Tk):
         if point is None:
             status_var.set("Mapillary: no position yet")
             return
+        st = self._mly_state(pane)
         if not force:
             if not bool(self.mapillary_auto_var.get()):
                 return
@@ -6392,14 +6747,14 @@ class DaumApp(tk.Tk):
             # rate, independent of the OSM position-indicator refresh rate.
             interval_s = 1.0 / self._mapillary_refresh_hz()
             now = time.monotonic()
-            if now - self._mapillary_last_auto_fetch_time < interval_s:
+            if now - st["last_auto"] < interval_s:
                 return
         token = get_access_token(self.mapillary_token_var.get())
         if not token:
-            status_var.set(
-                "Mapillary: set an access token (or MAPILLARY_ACCESS_TOKEN env var) "
-                "to fetch live imagery."
-            )
+            msg = ("Mapillary: set an access token (or MAPILLARY_ACCESS_TOKEN env var) "
+                   "to fetch live imagery.")
+            if status_var.get() != msg:
+                status_var.set(msg)
             return
 
         try:
@@ -6408,24 +6763,28 @@ class DaumApp(tk.Tk):
             radius = 60
 
         # Avoid spamming API: fetch when moved enough / heading changed / forced.
-        key = (pane, round(point.lat, 4), round(point.lon, 4),
-               None if heading is None else int(heading // 20), radius)
-        if not force and key == self._mapillary_last_fetch_key:
+        # The bucket is coarser (3 decimals ~ 110 m) so small steps of the live
+        # position indicator do not retrigger the image at every refresh tick.
+        key = (round(point.lat, 3), round(point.lon, 3),
+               None if heading is None else int(heading // 30), radius)
+        if not force and key == st["key"]:
             return
-        if self._mapillary_fetch_inflight and not force:
+        if st["inflight"] and not force:
             return
         # A forced fetch (e.g. corrected token) supersedes any in-flight one;
-        # the generation bump below makes the old result stale.
-        self._mapillary_last_fetch_key = key
-        self._mapillary_last_auto_fetch_time = time.monotonic()
-        self._mapillary_fetch_inflight = True
-        self._mapillary_gen += 1
-        gen = self._mapillary_gen
+        # the generation bump below makes the old result stale.  This is
+        # tracked per pane, so GPX and Free-Roam never invalidate each other.
+        st["key"] = key
+        st["last_auto"] = time.monotonic()
+        st["inflight"] = True
+        st["gen"] += 1
+        gen = st["gen"]
+        box_w, box_h = self._mapillary_target_box(pane)
         status_var.set(f"Mapillary: fetching image near {point.lat:.5f}, {point.lon:.5f}...")
 
         def worker():
-            # Results are queued and applied on the Tk main thread (calling Tk
-            # methods from a worker thread can silently fail on Linux builds).
+            # Network, JPEG decoding (ffmpeg/Pillow) and scaling all happen off
+            # the Tk main thread so the GUI never freezes during a fetch.
             try:
                 data, best = fetch_best_image(
                     point.lat, point.lon,
@@ -6445,14 +6804,18 @@ class DaumApp(tk.Tk):
                     "heading": heading,
                     "url": best.thumb_url,
                 }
-                self._mapillary_queue.put(("result", gen, data, meta, heading, pane))
+                saved_path = self._save_mapillary_jpeg(data, str(best.id or ""))
+                display, how = self._prepare_mapillary_bytes(data, box_w, box_h)
+                self._mapillary_queue.put(
+                    ("result", gen, display, meta, heading, pane, how, saved_path)
+                )
             except Exception as exc:
                 self._mapillary_queue.put(("error", gen, str(exc), pane))
 
         try:
             threading.Thread(target=worker, name="MapillaryFetch", daemon=True).start()
         except Exception as exc:
-            self._mapillary_fetch_inflight = False
+            st["inflight"] = False
             self._on_mapillary_error(str(exc), pane)
 
     def _poll_mapillary_queue(self) -> None:
@@ -6460,20 +6823,28 @@ class DaumApp(tk.Tk):
         try:
             while True:
                 item = self._mapillary_queue.get_nowait()
+                kind = item[0] if item else ""
                 gen = item[1] if len(item) > 1 else None
-                if gen != self._mapillary_gen:
-                    continue  # stale result from an older position
-                kind = item[0]
                 pane = item[5] if kind == "result" and len(item) > 5 else (
                     item[3] if kind == "error" and len(item) > 3 else "gpx"
                 )
-                self._mapillary_fetch_inflight = False
+                if pane not in ("gpx", "free_roam"):
+                    continue
+                st = self._mly_state(pane)
+                if gen != st["gen"]:
+                    continue  # stale result from an older request in this pane
+                st["inflight"] = False
                 if kind == "result":
-                    self._on_mapillary_result(item[2], item[3], item[4], None, pane)
+                    how = item[6] if len(item) > 6 else ""
+                    saved_path = item[7] if len(item) > 7 else None
+                    self._on_mapillary_result(item[2], item[3], item[4], None, pane,
+                                              how=how, saved_path=saved_path)
                 elif kind == "error":
                     self._on_mapillary_error(item[2], pane)
                 elif kind == "note":
-                    self.mapillary_status_var.set(f"Mapillary: {item[2]}")
+                    var = self._mly_status_var(pane)
+                    if var is not None:
+                        var.set(f"Mapillary: {item[2]}")
         except queue.Empty:
             pass
         finally:
@@ -6483,10 +6854,7 @@ class DaumApp(tk.Tk):
                 pass
 
     def _on_mapillary_error(self, message: str, pane: str = "gpx") -> None:
-        var = getattr(
-            self, "fr_mapillary_status_var" if pane == "free_roam" else "mapillary_status_var",
-            None,
-        )
+        var = self._mly_status_var(pane)
         if var is not None:
             var.set(f"Mapillary fetch failed: {message}")
 
@@ -6524,51 +6892,73 @@ class DaumApp(tk.Tk):
         except Exception as exc:
             return None, f"{how}: {exc}"
 
+    @staticmethod
+    def _fit_mapillary_photo(photo, box_w: int, box_h: int):
+        """Downscale a PhotoImage with integer subsampling so it fits its pane."""
+        try:
+            pw, ph = photo.width(), photo.height()
+        except Exception:
+            return photo
+        if pw <= 0 or ph <= 0:
+            return photo
+        scale = min(box_w / pw, box_h / ph, 1.0)
+        if scale >= 0.999:
+            return photo
+        den = max(2, int(math.ceil(1.0 / max(scale, 1e-3))))
+        try:
+            return photo.subsample(den)
+        except Exception:
+            return photo
+
     def _on_mapillary_result(self, image_bytes: Optional[bytes], meta: Optional[dict],
                              heading: Optional[float], note: Optional[str],
-                             pane: str = "gpx") -> None:
+                             pane: str = "gpx", how: str = "",
+                             saved_path: Optional[str] = None) -> None:
         is_fr = pane == "free_roam"
-        status_var = getattr(
-            self, "fr_mapillary_status_var" if is_fr else "mapillary_status_var", None
-        )
-        label = getattr(
-            self, "fr_mapillary_image_label" if is_fr else "mapillary_image_label", None
-        )
+        status_var = self._mly_status_var(pane)
+        label = self._mly_label_for(self, pane)
         photo_attr = "_fr_mapillary_photo" if is_fr else "_mapillary_photo"
+        st = self._mly_state(pane)
         if status_var is None:
             return
         if not image_bytes or not meta:
             status_var.set(f"Mapillary: {note or 'no image'}")
             return
-        photo, how = self._photo_from_image_bytes(image_bytes)
-        saved_path = self._save_mapillary_jpeg(image_bytes, str(meta.get("id") or ""))
-        self._mapillary_last_image_path = saved_path
-
-        ang = meta.get("compass_angle")
-        hd = meta.get("heading")
-        pano = " pano" if meta.get("is_pano") else ""
-        if photo is None:
+        try:
+            base = tk.PhotoImage(data=image_bytes)
+        except Exception as exc:
             setattr(self, photo_attr, None)
+            st["base_photo"] = None
             if label is not None:
                 label.config(
                     image="",
                     text=(
-                        "Mapillary image fetched, but no JPEG decoder is available.\n"
-                        f"{how}\n"
+                        "Mapillary image fetched, but Tk could not decode it.\n"
+                        f"{how or exc}\n"
                         f"Image saved to: {saved_path or '(could not save)'}\n"
                         f"Image ID: {meta.get('id')}"
                     ),
                 )
             status_var.set(
-                f"Mapillary image found but not renderable: {how} "
-                f"id={meta.get('id')} compass={ang} heading={hd}"
+                f"Mapillary image found but not renderable: {how or exc} "
+                f"id={meta.get('id')}"
             )
             return
 
-        # Keep a reference so Tk does not garbage-collect the image.
-        setattr(self, photo_attr, photo)
+        # Reference kept per pane so Tk does not garbage-collect the images.
+        st["base_photo"] = base
+        st["meta"] = meta
+        st["how"] = how
+        st["image_path"] = saved_path
+        box_w, box_h = self._mapillary_target_box(pane)
+        shown = self._fit_mapillary_photo(base, box_w, box_h)
+        setattr(self, photo_attr, shown)
         if label is not None:
-            label.config(image=photo, text="")
+            label.config(image=shown, text="")
+
+        ang = meta.get("compass_angle")
+        hd = meta.get("heading")
+        pano = " pano" if meta.get("is_pano") else ""
         if hd is not None:
             status_var.set(
                 f"Mapillary{pano} id={meta.get('id')}  compass={ang if ang is not None else '-'}°  "
@@ -6579,8 +6969,38 @@ class DaumApp(tk.Tk):
                 f"Mapillary{pano} id={meta.get('id')}  compass={ang if ang is not None else '-'}°  ({how})"
             )
 
+    def _schedule_mapillary_redisplay(self, pane: str) -> None:
+        """Debounced re-fit of the cached Mapillary image when its pane resizes."""
+        attr = f"_mly_redisplay_after_{pane}"
+        after_id = getattr(self, attr, None)
+        if after_id:
+            try:
+                self.after_cancel(after_id)
+            except Exception:
+                pass
+        try:
+            setattr(self, attr, self.after(180, lambda p=pane: self._redisplay_mapillary(p)))
+        except Exception:
+            setattr(self, attr, None)
+
+    def _redisplay_mapillary(self, pane: str) -> None:
+        setattr(self, f"_mly_redisplay_after_{pane}", None)
+        st = self._mly_state(pane)
+        base = st.get("base_photo")
+        label = self._mly_label_for(self, pane)
+        if base is None or label is None or not label.winfo_ismapped():
+            return
+        box_w, box_h = self._mapillary_target_box(pane)
+        shown = self._fit_mapillary_photo(base, box_w, box_h)
+        setattr(self, "_fr_mapillary_photo" if pane == "free_roam" else "_mapillary_photo", shown)
+        try:
+            label.config(image=shown)
+        except Exception:
+            pass
+
     def _open_mapillary_image(self) -> None:
-        path = getattr(self, "_mapillary_last_image_path", None)
+        pane = "free_roam" if self._free_roam_tab_selected() else "gpx"
+        path = self._mly_state(pane).get("image_path")
         if not path or not os.path.exists(path):
             messagebox.showinfo("Mapillary image", "No fetched Mapillary image file available yet.")
             return
@@ -6936,8 +7356,14 @@ class DaumApp(tk.Tk):
                 self._on_webcam_activate()
             if selected == str(self.free_roam_tab):
                 self._on_webcam_activate_position()
+                self._refresh_free_roam_info()
+                self._refresh_free_roam_live_values()
+                self._draw_free_roam_profile()
                 self._draw_free_roam_map(force_full=True)
                 self._on_free_roam_stats_configure()
+                self._maybe_update_crossing_visibility_later()
+                if self.free_roam_network is not None:
+                    self._maybe_update_mapillary(pane="free_roam")
         except Exception:
             pass
 

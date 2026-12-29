@@ -620,6 +620,7 @@ class FreeRoamRide:
         start_lon: float,
         start_heading_deg: Optional[float] = None,
         approach_m: float = APPROACH_M,
+        crossing_visible: Optional[Callable[[int], bool]] = None,
     ) -> None:
         if not network.allowed_way_list():
             raise ValueError("No ridable OSM ways available; enable more highway types or reload map data.")
@@ -628,6 +629,9 @@ class FreeRoamRide:
             raise ValueError("No ridable OSM way near the selected starting point.")
         self.network = network
         self.approach_m = max(10.0, float(approach_m))
+        # Optional predicate: only the single next decision node that is visible
+        # in the current map view may trigger crossing choices.
+        self.crossing_visible = crossing_visible
         self.way_id, self.direction, self.pos_m, _ = near
         if start_heading_deg is not None:
             # Choose direction whose forward bearing is closer to the heading.
@@ -710,12 +714,114 @@ class FreeRoamRide:
         candidates.sort()
         return candidates[0][1], candidates[0][0]
 
+    def _is_crossing_visible(self, node_id: int) -> bool:
+        if self.crossing_visible is None:
+            return True
+        try:
+            return bool(self.crossing_visible(node_id))
+        except Exception:
+            return True
+
     def _refresh_crossing(self, node_id: int) -> None:
         heading = self.heading_deg()
         self.crossing = self.network.crossing_options(
             node_id, heading, incoming_way_id=self.way_id
         )
         # 0 is always U-turn on the current way; 1..N are clockwise options.
+
+    def _node_incoming_heading(self, node_id: int) -> Optional[float]:
+        """Heading of the current way just before reaching ``node_id``."""
+        way = self.network.ways.get(self.way_id)
+        if way is None:
+            return None
+        try:
+            idx = way.nodes.index(node_id)
+        except ValueError:
+            return self.heading_deg()
+        prev_idx = idx - self.direction
+        if 0 <= prev_idx < len(way.nodes):
+            a = self.network.nodes.get(way.nodes[prev_idx])
+            b = self.network.nodes.get(node_id)
+            if a is not None and b is not None:
+                return _bearing(a.lat, a.lon, b.lat, b.lon)
+        return self.heading_deg()
+
+    def _auto_pass_node(self, node_id: int) -> bool:
+        """Ride on through an ignored (invisible) decision node without waiting.
+
+        Mid-way junctions are simply passed on the current way; at a way end the
+        straight-ahead continuation (option 1) is taken automatically, or the
+        ride turns around at a true dead end.  Returns True if waiting.
+        """
+        way = self.network.ways.get(self.way_id)
+        s = self.network._way_s.get(self.way_id)
+        if way is not None and s:
+            try:
+                idx = way.nodes.index(node_id)
+            except ValueError:
+                idx = -1
+            end_idx = len(way.nodes) - 1 if self.direction > 0 else 0
+            if 0 <= idx < len(way.nodes) and idx != end_idx:
+                # Current way continues past the junction: no choice needed.
+                self.last_junction_node = node_id
+                return False
+        heading = self._node_incoming_heading(node_id)
+        if heading is None:
+            self.last_junction_node = node_id
+            return False
+        crossing = self.network.crossing_options(
+            node_id, heading, incoming_way_id=self.way_id
+        )
+        self.crossing = crossing
+        if crossing.options:
+            self.waiting = True
+            ok = self.choose(1)
+            if not ok:
+                self.crossing = None
+                self.waiting = False
+                self.last_junction_node = node_id
+            return False
+        # Dead end: turn around automatically.
+        self.crossing = None
+        self.waiting = False
+        self.direction = -self.direction
+        self.last_junction_node = None
+        self._last_sample_m = -1e9
+        return False
+
+    def skip_crossing(self) -> bool:
+        """Ignore the current crossing (e.g. it scrolled out of the map view).
+
+        Continues along the current way; at a way end follows the straight-ahead
+        continuation (or turns around at a dead end) so the ride never stalls.
+        """
+        with self._lock:
+            crossing = self.crossing
+            if crossing is None:
+                return False
+            node_id = crossing.node_id
+            length = self.network.way_length_m(self.way_id)
+            ahead = (length - self.pos_m) if self.direction > 0 else self.pos_m
+            self.crossing = None
+            self.waiting = False
+            self._last_sample_m = -1e9
+            if ahead > 1.0:
+                self.last_junction_node = node_id
+                return True
+            # Way ends at the ignored junction: continue straight ahead via
+            # the first (straightest) option; no continuation turns around.
+            if crossing.options:
+                self.crossing = crossing
+                self.waiting = True
+                ok = self.choose(1)
+                if not ok:
+                    self.crossing = None
+                    self.waiting = False
+                    self.last_junction_node = node_id
+                return ok
+            self.direction = -self.direction
+            self.last_junction_node = None
+            return True
 
     def advance(
         self,
@@ -734,19 +840,29 @@ class FreeRoamRide:
             if self.waiting:
                 self._record_sample(power_w, cadence_rpm, heart_rate, speed_kmh, grade_pct)
                 return True
+            # A stale preview crossing whose junction is no longer visible is
+            # discarded; only the ONE next decision node directly ahead counts.
+            if self.crossing is not None and not self._is_crossing_visible(self.crossing.node_id):
+                self.crossing = None
             node_id, dist = self._next_decision()
-            if node_id is not None and dist <= self.approach_m and self.crossing is None:
+            visible = node_id is not None and self._is_crossing_visible(node_id)
+            if node_id is not None and visible and dist <= self.approach_m and self.crossing is None:
                 self._refresh_crossing(node_id)
             step = distance_m
             if node_id is not None and step >= dist - 0.5:
                 step = max(0.0, dist - 0.5)
                 self.pos_m += self.direction * step
                 self.traveled_m += step
-                if self.crossing is None:
-                    self._refresh_crossing(node_id)
-                self.waiting = True
+                if visible:
+                    if self.crossing is None:
+                        self._refresh_crossing(node_id)
+                    self.waiting = True
+                    self._record_sample(power_w, cadence_rpm, heart_rate, speed_kmh, grade_pct)
+                    return True
+                # Invisible junction directly ahead: ignore it completely.
+                self._auto_pass_node(node_id)
                 self._record_sample(power_w, cadence_rpm, heart_rate, speed_kmh, grade_pct)
-                return True
+                return False
             self.pos_m += self.direction * step
             self.traveled_m += step
             length = self.network.way_length_m(self.way_id)

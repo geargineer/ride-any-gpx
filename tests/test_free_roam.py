@@ -212,6 +212,104 @@ class FreeRoamRideTests(_IoMixin, unittest.TestCase):
         self.assertAlmostEqual(point.lat, ride.position().lat)
 
 
+class CrossingVisibilityTests(unittest.TestCase):
+    """Only the single next junction ahead, and only while visible on the map."""
+
+    def make_crossing_network(self) -> OsmNetwork:
+        deg = 0.001  # ~111 m north-south, ~76 m east-west at lat 47
+        nodes = {
+            1: OsmNode(1, 47.0, 8.0 - deg, ele=100.0),
+            2: OsmNode(2, 47.0, 8.0, ele=100.0),
+            3: OsmNode(3, 47.0, 8.0 + deg, ele=100.0),
+            4: OsmNode(4, 47.0 + deg, 8.0, ele=100.0),
+            5: OsmNode(5, 47.0 - deg, 8.0, ele=100.0),
+        }
+        ways = {
+            10: OsmWay(10, "secondary", [1, 2, 3], name="Main"),
+            20: OsmWay(20, "cycleway", [4, 2, 5], name="Cross"),
+        }
+        return OsmNetwork(nodes, ways, ["secondary", "cycleway"])
+
+    def test_invisible_crossing_is_ignored_mid_way(self) -> None:
+        net = self.make_crossing_network()
+        start_lon = 8.0 - 0.0002  # ~15 m west of node 2
+        ride = FreeRoamRide(net, 47.0, start_lon,
+                            crossing_visible=lambda _nid: False)
+        for _ in range(5):
+            wait = ride.advance(10.0, power_w=120, cadence_rpm=90,
+                                heart_rate=110, speed_kmh=20, dt_s=0.5)
+            self.assertFalse(wait)
+            self.assertFalse(ride.waiting)
+        # The ride passed the invisible junction on the same way.
+        self.assertEqual(ride.way_id, 10)
+        self.assertEqual(ride.direction, 1)
+        self.assertGreater(ride.traveled_m, 40.0)
+
+    def test_visible_crossing_waits_and_skip_continues(self) -> None:
+        net = self.make_crossing_network()
+        start_lon = 8.0 - 0.0002
+        ride = FreeRoamRide(net, 47.0, start_lon,
+                            crossing_visible=lambda _nid: True)
+        wait = False
+        for _ in range(8):
+            wait = ride.advance(10.0)
+            if wait:
+                break
+        self.assertTrue(wait)
+        self.assertTrue(ride.waiting)
+        self.assertIsNotNone(ride.crossing)
+        self.assertEqual(ride.crossing.node_id, 2)
+        # Panning the junction out of view ignores it; the ride continues on
+        # the current way without waiting.
+        self.assertTrue(ride.skip_crossing())
+        self.assertFalse(ride.waiting)
+        self.assertIsNone(ride.crossing)
+        self.assertEqual(ride.way_id, 10)
+        wait = ride.advance(20.0)
+        self.assertFalse(wait)
+        self.assertGreater(ride.traveled_m, 30.0)
+        self.assertEqual(ride.way_id, 10)
+
+    def test_invisible_crossing_automatically_takes_straightest_at_way_end(self) -> None:
+        # Way 10 ends at node 2 where way 20 crosses: ignoring the invisible
+        # end-of-way junction automatically continues on the straightest option.
+        nodes = {
+            1: OsmNode(1, 47.0, 7.9990, ele=100.0),
+            2: OsmNode(2, 47.0, 8.0000, ele=100.0),
+            4: OsmNode(4, 47.0010, 8.0000, ele=100.0),
+            5: OsmNode(5, 46.9990, 8.0000, ele=100.0),
+        }
+        ways = {
+            10: OsmWay(10, "secondary", [1, 2], name="East Road"),
+            20: OsmWay(20, "cycleway", [4, 2, 5], name="North-South Path"),
+        }
+        net = OsmNetwork(nodes, ways, list(DEFAULT_ALLOWED_HIGHWAYS))
+        ride = FreeRoamRide(net, 47.0, 7.9995,
+                            crossing_visible=lambda _nid: False)
+        for _ in range(8):
+            self.assertFalse(ride.advance(10.0))
+        self.assertFalse(ride.waiting)
+        # Ignored end-of-way junction: straightest option (Cross) was taken.
+        self.assertEqual(ride.way_id, 20)
+        self.assertIsNone(ride.crossing)
+        self.assertGreater(ride.traveled_m, 37.0)
+
+    def test_predicate_false_then_true_can_wait_at_junction(self) -> None:
+        net = self.make_crossing_network()
+        state = {"visible": False}
+        ride = FreeRoamRide(net, 47.0, 8.0 - 0.0002,
+                            crossing_visible=lambda _nid: state["visible"])
+        self.assertFalse(ride.advance(10.0))  # still approaching, invisible
+        state["visible"] = True
+        wait = False
+        for _ in range(8):
+            wait = ride.advance(10.0)
+            if wait:
+                break
+        self.assertTrue(wait)
+        self.assertEqual(ride.crossing.node_id, 2)
+
+
 class FreeRoamSettingsTests(unittest.TestCase):
     def test_defaults(self) -> None:
         self.assertEqual(DEFAULTS["route_color"], DEFAULT_ROUTE_COLOR)

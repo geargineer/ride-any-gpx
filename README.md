@@ -41,8 +41,11 @@ tested without a bike.
   - Configurable allowed highway types (default: `primary`, `secondary`,
     `tertiary`, `unclassified`, `service`, `cycleway`) and highlighted way color
     (default light blue `#8fd3ff`, also used for GPX routes).
-  - Near junctions, numbered options `1`, `2`, ... appear clockwise starting
-    from the way you are on; press `0` to turn around (or click the buttons).
+  - Only the single next junction directly ahead is considered. If that
+    junction is not visible in the current OSM map view it is ignored and the
+    ride continues without stopping. At a visible junction, numbered options
+    `1`, `2`, ... appear clockwise starting from the way you are on; press `0`
+    to turn around (or click the buttons).
   - Resistance uses the same global formula and Gaussian-averaged grade as GPX
     routes; the virtual rider, Mapillary, webcam and IP-Radio follow the live
     map position.
@@ -392,18 +395,23 @@ current step's target.
 ### Free-Roam
 
 The **Free-Roam** main tab lets you ride streets and cyclepaths on the OSM map
-without preparing a GPX route. Its layout matches the GPX **Split view** (OSM
-map + Mapillary side by side, compact altitude profile, live HEARTRATE/CADENCE
-and POWER/DIST/SPEED, right-hand Nearest webcam panel, crossing choices and
-ride/gear controls).
+without preparing a GPX route. Its layout matches the GPX **Split view**: equal
+OSM map and Mapillary columns above a full-width stats panel (live
+HEARTRATE/CADENCE and one-row POWER/DIST/SPEED with the compact altitude
+profile), with the right-hand Nearest webcam / Crossing / ride controls column
+beside it.
 
 1. Connect to the ergometer (real serial port, **SIMULATION**, or **VIRTUAL
    RIDER**).
-2. Enter a starting latitude/longitude (or right-click the OSM map -> *load OSM
-   area here* / *set starting point*, or leave the fields empty to use the
-   current GPX map position) and press **Load OSM area**. Ways are fetched from
-   Overpass (`https://overpass-api.de/api/interpreter`, with a fallback server)
-   and cached for 7 days in `~/.cache/daum_ergometer/osm_ways`.
+2. The Free-Roam starting point defaults to the current/start point of the GPX
+   route loaded in the **GPX route** tab (select a different start point there
+   and Free-Roam follows while its lat/lon fields were not edited manually).
+   Press **Use GPX start** to take the GPX point and load the OSM area around
+   it, or enter a starting latitude/longitude (or right-click the OSM map ->
+   *load OSM area here* / *set starting point*) and press **Load OSM area**.
+   Ways are fetched from Overpass (`https://overpass-api.de/api/interpreter`,
+   with a fallback server) and cached for 7 days in
+   `~/.cache/daum_ergometer/osm_ways`.
 3. In **User data** -> **free-roam** choose the allowed OSM highway types
    (`motorway`, `trunk`, `primary`, `secondary`, `tertiary`, `unclassified`,
    `service`, `cycleway`) and pick the highlight color with **Choose route
@@ -413,10 +421,16 @@ ride/gear controls).
    recording and adjusts resistance from the global formula using the
    Gaussian-averaged grade at the current OSM map point (same averaging window
    as GPX routes).
-5. Approaching a junction, the possible continuations are numbered `1`, `2`, ...
-   clockwise from the way you are riding (current way = `0`). Press the number
-   key or click the button to choose; press `0` to turn around. Distance
-   travelled while waiting at the junction is ignored.
+5. Only **one** crossing is active at a time: the next junction directly ahead
+   on your way. If that junction is outside the visible OSM map area (panned
+   off-screen, zoomed out of view, or the Free-Roam tab is hidden) it is
+   ignored and the ride continues along the current way (at a way end the
+   straightest continuation is taken automatically). At a visible junction the
+   possible continuations are numbered `1`, `2`, ... clockwise from the way
+   you are riding (current way = `0`). Press the number key or click the button
+   to choose; press `0` to turn around. If you pan the junction out of the map
+   view while waiting, the crossing is ignored as well. Distance travelled
+   while waiting at the junction is ignored.
 6. **Pause** sets 25 W, **Stop** releases control, stops the CSV recording and
    writes a GPX file (`free_roam_*.gpx` in the recording folder) containing
    `<power>`, `<cadence>`, `<hr>`, `<speed>`, `<grade>` and the OSM network in
