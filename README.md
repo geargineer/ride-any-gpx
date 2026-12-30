@@ -469,10 +469,12 @@ moves more than 10% off-center.
    way leg coloured like its number. Without a rider choice the automatic
    default is: **two ways to choose -> way `1`**, **more than two ways ->
    way `2`** (one way -> `1`). A junction with no selectable ways at all
-   (only `0` would be possible) is ignored completely and the ride continues
-   ahead on the current way; at a true dead end it turns back silently
-   without showing a 0-only junction. Before reaching the junction press a
-   number key **1..N** or
+   (only `0` would be possible) is ignored completely: no numbers are shown
+   and `0` is never auto-selected. The ride continues ahead on the current
+   way (or, at a way end with a physical extreme-angle/hairpin continuation,
+   silently follows that continuation). At a true dead end the ride does not
+   auto-turn; press **0** explicitly to turn around. Before reaching the
+   junction press a number key **1..N** or
    click the numbered button to override this default; you can change your
    mind and enter another number any time before the junction, and the
    selected way is highlighted on the map and in the Free-Roam ride panel.

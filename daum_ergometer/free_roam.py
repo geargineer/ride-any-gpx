@@ -773,11 +773,16 @@ class OsmNetwork:
 
     def crossing_options(
         self, node_id: int, current_heading_deg: float,
-        incoming_way_id: Optional[int] = None,
+        incoming_way_id: Optional[int] = None, *,
+        exclude_uturn_angle: bool = True,
+        incoming_direction: Optional[int] = None,
     ) -> Crossing:
         """Outgoing ways at ``node_id``, numbered clockwise from current heading.
 
         The reverse along the current way is excluded (it is choice 0 = U-turn).
+        With ``exclude_uturn_angle=False`` only the exact reverse leg of the
+        incoming way is excluded; used as a silent fallback for junctions that
+        would otherwise have no selectable way (e.g. a hairpin continuation).
         """
         node = self.nodes.get(node_id)
         if node is None:
@@ -798,9 +803,13 @@ class OsmNetwork:
                 if key in seen:
                     continue
                 seen.add(key)
+                if (not exclude_uturn_angle and incoming_way_id is not None
+                        and incoming_direction is not None
+                        and wid == incoming_way_id and direction == -incoming_direction):
+                    continue  # exact reverse of the incoming way
                 heading = _bearing(node.lat, node.lon, other.lat, other.lon)
                 delta = _cw_delta(current_heading_deg, heading)
-                if 165.0 <= delta <= 195.0:
+                if exclude_uturn_angle and 165.0 <= delta <= 195.0:
                     continue  # essentially back the way we came -> option 0
                 label = way.name or way.highway
                 if way.oneway and direction < 0:
@@ -1208,15 +1217,42 @@ class FreeRoamRide:
                 return _bearing(a.lat, a.lon, b.lat, b.lon)
         return self.heading_deg()
 
+    def _fallback_continuation(self, node_id: int) -> Optional[Crossing]:
+        """Silent continuation when normal junction options are empty.
+
+        If the current way ends and another allowed outgoing way exists but was
+        filtered as an extreme-angle turn (e.g. hairpin/switchback), follow the
+        straightest such leg without showing a 0-only junction.  Returns None
+        when there is genuinely no outgoing way (true dead end).
+        """
+        heading = self._node_incoming_heading(node_id)
+        if heading is None:
+            heading = self.heading_deg()
+        crossing = self.network.crossing_options(
+            node_id, heading, incoming_way_id=self.way_id,
+            exclude_uturn_angle=False, incoming_direction=self.direction,
+        )
+        if not crossing.options:
+            return None
+        best = min(
+            crossing.options, key=lambda opt: _angle_diff(heading, opt.heading_deg)
+        )
+        crossing.selected_number = best.number
+        return crossing
+
     def _move_along(self, distance_m: float) -> None:
         distance_m = max(0.0, float(distance_m))
         if distance_m <= 0.0:
             return
-        self.pos_m += self.direction * distance_m
-        self.traveled_m += distance_m
+        old_pos = self.pos_m
+        new_pos = old_pos + self.direction * distance_m
         length = self.network.way_length_m(self.way_id)
         if length > 0:
-            self.pos_m = max(0.0, min(length, self.pos_m))
+            new_pos = max(0.0, min(length, new_pos))
+        self.pos_m = new_pos
+        # At a dead end (no continuation) the position clamps; don't keep
+        # accumulating distance while the marker cannot move.
+        self.traveled_m += abs(new_pos - old_pos)
 
     def _apply_choice(self, crossing: Crossing, number: int) -> bool:
         """Apply 0 (U-turn) or 1..N (way) at the crossing's junction."""
@@ -1277,12 +1313,17 @@ class FreeRoamRide:
                 self.crossing = None
                 self.last_junction_node = node_id
             return False
-        # Dead end: turn around automatically.
-        self.crossing = None
-        self.waiting = False
-        self.direction = -self.direction
-        self.last_junction_node = None
-        self._last_sample_m = -1e9
+        # No regular options: never auto-select 0 / turn around.  Silently
+        # continue on a physical hairpin continuation if one exists; otherwise
+        # ignore the junction completely (the rider can press 0 to turn back).
+        fallback = self._fallback_continuation(node_id)
+        if fallback is not None:
+            if not self._apply_choice(fallback, fallback.selected_number or 1):
+                self.crossing = None
+                self.last_junction_node = node_id
+        else:
+            self.crossing = None
+            self.last_junction_node = node_id
         return False
 
     def turn_around_now(self) -> bool:
@@ -1369,14 +1410,22 @@ class FreeRoamRide:
                             self._refresh_crossing(node_id)
                         crossing = self.crossing
                         if crossing is not None and not crossing.options:
-                            # No selectable ways (only 0): ignore the junction.
+                            # No selectable ways (only 0): ignore the junction,
+                            # never auto-turn.  Continue on the current way or
+                            # a physical hairpin continuation; at a true dead
+                            # end just stop at the way end (0 remains manual).
                             self.crossing = None
                             if self._way_continues_past(node_id):
                                 self.last_junction_node = node_id
                             else:
-                                # True dead end: only turning back is possible;
-                                # do it silently without a 0-only junction.
-                                self._auto_pass_node(node_id)
+                                fallback = self._fallback_continuation(node_id)
+                                if fallback is not None:
+                                    if not self._apply_choice(
+                                        fallback, fallback.selected_number or 1
+                                    ):
+                                        self.last_junction_node = node_id
+                                else:
+                                    self.last_junction_node = node_id
                         elif crossing is None or not self._apply_choice(crossing, crossing.choice):
                             self.crossing = None
                             self.last_junction_node = node_id

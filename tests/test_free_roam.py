@@ -237,7 +237,7 @@ class FreeRoamRideTests(_IoMixin, unittest.TestCase):
         self.assertEqual(ride.direction, -1)  # north toward node 4
 
         # Dead end (way 10 only): no selectable way -> no 0-only junction is
-        # shown.  At the true way end the ride turns back silently.
+        # shown, and the ride does NOT auto-turn at the true way end.
         dead_nodes = {
             1: OsmNode(1, 47.0, 7.9990, ele=100.0),
             2: OsmNode(2, 47.0, 8.0000, ele=100.0),
@@ -248,12 +248,40 @@ class FreeRoamRideTests(_IoMixin, unittest.TestCase):
         self.assertFalse(ride.advance(10.0))
         self.assertIsNone(ride.crossing)
         for _ in range(10):
-            if ride.direction < 0:
-                break
             ride.advance(10.0)
+            self.assertIsNone(ride.crossing)
+        self.assertEqual(ride.direction, 1)       # no automatic turn-around
+        self.assertAlmostEqual(ride.pos_m, dead.way_length_m(10), delta=0.2)
+        # Turning around remains an explicit rider action (key 0).
+        self.assertTrue(ride.turn_around_now())
         self.assertEqual(ride.direction, -1)
-        self.assertIsNone(ride.crossing)
-        self.assertFalse(ride.waiting)
+
+    def test_hairpin_continuation_at_way_end_is_taken_silently(self) -> None:
+        # Way 10 ends at node 2; way 20 continues from node 2 back around a
+        # hairpin (bearing delta ~180 deg), so normal crossing options are
+        # empty.  The junction must not be shown and must not turn around:
+        # the ride silently follows the physical continuation way 20.
+        nodes = {
+            1: OsmNode(1, 47.0, 7.9990, ele=100.0),
+            2: OsmNode(2, 47.0, 8.0000, ele=100.0),
+            3: OsmNode(3, 47.0, 7.9998, ele=100.0),
+        }
+        ways = {
+            10: OsmWay(10, "secondary", [1, 2], name="In"),
+            20: OsmWay(20, "secondary", [2, 3], name="HairpinOut"),
+        }
+        net = OsmNetwork(nodes, ways, ["secondary"])
+        ride = FreeRoamRide(net, 47.0, 7.9995)
+        self.assertEqual(ride.direction, 1)
+        # Normal options are indeed empty (only 0 would be shown).
+        heading = ride._node_incoming_heading(2)
+        self.assertEqual(net.crossing_options(2, heading).options, [])
+        for _ in range(4):
+            self.assertFalse(ride.advance(10.0))
+            self.assertIsNone(ride.crossing)
+        self.assertEqual(ride.way_id, 20)   # silently took the continuation
+        self.assertEqual(ride.direction, 1)
+        self.assertGreater(ride.traveled_m, 37.0)
 
     def test_empty_option_junction_is_ignored_and_ride_goes_ahead(self) -> None:
         # Current way 10 bends back sharply at node 2 (so its forward leg is
