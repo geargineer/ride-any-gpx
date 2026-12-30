@@ -420,7 +420,10 @@ stats panel (live HEARTRATE/CADENCE and one-row POWER/DIST/SPEED with the
 compact altitude profile), with the right-hand Nearest webcam / Free-Roam ride
 / Virtual rider column beside it. The current position is shown with the same
 red crosshair marker as in the GPX route OSM map (the selected start point
-before a ride starts, the live rider position while riding).
+before a ride starts, the live rider position while riding). Re-enabling
+**Center map** immediately recenters the Free-Roam map on that crosshair
+position (riding or not); while riding it also recenters whenever the rider
+moves more than 10% off-center.
 
 1. Connect to the ergometer (real serial port, **SIMULATION**, or **VIRTUAL
    RIDER**).
@@ -458,16 +461,19 @@ before a ride starts, the live rider position while riding).
 5. Only **one** junction is active at a time: the next crossing directly ahead
    on your way. Movement never pauses at a junction. When it appears (within
    the approach distance and visible on the map), its possible continuations
-   are numbered `1`, `2`, ... clockwise from the way you are riding (current
-   way = `0` = turn around). Without a rider choice the automatic default is:
-   **two ways to choose -> way `1`**, **more than two ways -> way `2`**
-   (one way -> `1`; dead end with no continuation -> turn around `0`).
-   Before reaching the junction press a number key **0..N** or click the
-   numbered button to override this default; you can change your mind and
-   enter another number any time before the junction, and the selected way is
-   highlighted on the map and in the Free-Roam ride panel. When the junction
-   is reached, the selected/default way is applied automatically and riding
-   continues without stopping. If the junction is not visible on the current
+   are numbered `1`, `2`, ... clockwise from the way you are riding, each
+   way leg coloured like its number. Without a rider choice the automatic
+   default is: **two ways to choose -> way `1`**, **more than two ways ->
+   way `2`** (one way -> `1`; dead end with no continuation -> turn around
+   internally). Before reaching the junction press a number key **1..N** or
+   click the numbered button to override this default; you can change your
+   mind and enter another number any time before the junction, and the
+   selected way is highlighted on the map and in the Free-Roam ride panel.
+   Pressing **0** at any time immediately turns around at the current
+   position and rides back in the opposite direction (no need to wait for a
+   junction). When the junction is reached, the selected/default way is
+   applied automatically and riding continues without stopping. If the
+   junction is not visible on the current
    map view (panned away, zoomed out, tab hidden, or preview dismissed by
    panning the junction out of view), it is ignored and the ride continues
    along the current way; at a way end the straightest continuation is taken
@@ -491,9 +497,12 @@ before a ride starts, the live rider position while riding).
 
 With **VIRTUAL RIDER** selected, **Start ride** uses the fixed cadence and gear
 rollouts from **Resistance Calculation** and applies the formula live using the
-current OSM grade. **+**, **-** (main keyboard or numpad), **0**..**9**,
-OSM/Mapillary refresh rates, auto tile downloads, Mapillary token, webcam and
-IP-Radio all work here as on the GPX tab.
+current OSM grade. **+**, **-** (main keyboard or numpad) shift gears,
+numpad **\*** / **/** zoom the OSM map (also on the GPX route tab), **0**
+turns around immediately at any time in Free-Roam, and **1**..**9** override
+the upcoming junction choice. OSM/Mapillary refresh rates, auto tile
+downloads, Mapillary token, webcam and IP-Radio all work here as on the GPX
+tab.
 
 ### IP-Radio
 

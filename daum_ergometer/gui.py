@@ -1786,9 +1786,9 @@ class DaumApp(tk.Tk):
             sec,
             text="Next junction ahead and visible on the map: the ride keeps moving. "
                  "Auto default is way 1 for two choices and way 2 for more than two. "
-                 "Press 0..N (or click) before the junction to override, and change "
-                 "your mind any time before reaching it. 0 = turn around; "
-                 "off-screen junctions are ignored.",
+                 "Press 1..N (or click) before the junction to override, and change "
+                 "your mind any time before reaching it. 0 = turn around immediately "
+                 "at any time; off-screen junctions are ignored.",
             bg=PANEL, fg=MUTED, wraplength=300, justify="left", font=("DejaVu Sans", 8),
         ).pack(fill="x", pady=(6, 0))
         tk.Label(
@@ -1800,7 +1800,8 @@ class DaumApp(tk.Tk):
             text="Start ride takes ERG control (program 0) and begins recording. "
                  "Stop releases control and saves the ride as a GPX file with "
                  "power, cadence, heart rate and OSM map data. "
-                 "Keys: 0..9 = crossing, + = Gear +, - = Gear - (numpad too).",
+                 "Keys: 0 = turn around now, 1..9 = junction choice, "
+                 "+/- = Gear +/- (numpad too), numpad * / = map zoom.",
             bg=PANEL, fg=MUTED, wraplength=300, justify="left", font=("DejaVu Sans", 8),
         ).pack(fill="x", pady=(6, 0))
 
@@ -2715,7 +2716,8 @@ class DaumApp(tk.Tk):
                             font=("DejaVu Sans", 11, "bold"), tags="fr_live",
                         )
                     lines = [f"Next junction: auto {default}, selected {choice}"]
-                    lines.append("0: Turn around" + ("  [selected]" if choice == 0 else ""))
+                    lines.append("0: Turn around (immediate)" +
+                                 ("  [selected]" if choice == 0 else ""))
                     for o in crossing.options:
                         mark = "  [selected]" if o.number == choice else ""
                         lines.append(f"{o.number}: {o.label or 'way'}{mark}")
@@ -2969,6 +2971,16 @@ class DaumApp(tk.Tk):
         if self.free_roam_ride is not None:
             return self.free_roam_ride.position(window_m=self._grade_window_m())
         return None
+
+    def _free_roam_crosshair_position(self):
+        """Position shown by the red crosshair marker (ride or start point)."""
+        ride = self.free_roam_ride
+        if ride is not None:
+            return ride.position(with_grade=False)
+        coords = self._free_roam_coords_from_ui() or self.free_roam_center
+        if coords is None:
+            return None
+        return GpxPoint(lat=float(coords[0]), lon=float(coords[1]), ele=0.0)
 
     def _autoload_free_roam_area_for_gpx(self, coords=None) -> None:
         """Load the OSM area around the GPX start point while Free-Roam is shown."""
@@ -3291,17 +3303,25 @@ class DaumApp(tk.Tk):
         if point is None or not bool(getattr(self, "gpx_center_map_var", None) and
                                     self.gpx_center_map_var.get()):
             return
-        if not self._free_roam_tab_selected():
+        if not force and not self._free_roam_tab_selected():
             return
         now = time.monotonic()
         if not force and now - getattr(self, "_fr_last_center_time", 0.0) < 1.0:
             return
         params = self._free_roam_map_params()
         if params is None:
+            if force:
+                self.free_roam_center = (float(point.lat), float(point.lon))
+                self._fr_map_render_key = None
+                self._fr_last_center_time = now
             return
         _b, zoom, _c, (w, h), _center = params
         view = getattr(self, "_fr_map_view", None)
         if view is None:
+            if force:
+                self.free_roam_center = (float(point.lat), float(point.lon))
+                self._fr_map_render_key = None
+                self._fr_last_center_time = now
             return
         cx_px, cy_px = latlon_to_pixel(point.lat, point.lon, zoom)
         if not force and not is_off_center(
@@ -3369,21 +3389,52 @@ class DaumApp(tk.Tk):
         self._refresh_free_roam_live_values()
         self._draw_free_roam_map(force_full=True)
 
+    def _turn_around_free_roam_now(self) -> bool:
+        """Immediately reverse direction at the current position (shortcut 0)."""
+        ride = self.free_roam_ride
+        if ride is None or not self.free_roam_running:
+            return False
+        ride.turn_around_now()
+        self._fr_last_frame_time = time.monotonic()
+        self.free_roam_status_var.set("Free-Roam: turning around (0)")
+        self._log("Free-Roam: turned around immediately (0).", "ok")
+        self._fr_choice_toast = {
+            "text": "Selected 0: Turn around",
+            "until": time.monotonic() + 2.0,
+        }
+        self._update_free_roam_crossing_ui()
+        if not self.virtual_mode and not self.free_roam_paused:
+            self._apply_free_roam_target(force=True)
+        self._refresh_free_roam_info()
+        self._refresh_free_roam_live_values()
+        self._draw_free_roam_profile()
+        self._draw_free_roam_map()
+        try:
+            self.after(2050, self._draw_free_roam_map)
+        except Exception:
+            pass
+        return True
+
     def _choose_free_roam_way(self, number: int) -> bool:
         """Override the upcoming junction option (can be changed any time before it)."""
         ride = self.free_roam_ride
-        if ride is None or not self.free_roam_running or ride.crossing is None:
+        if ride is None or not self.free_roam_running:
+            return False
+        try:
+            number = int(number)
+        except (TypeError, ValueError):
+            return False
+        if number == 0:
+            # 0 always means immediate U-turn at the current position.
+            return self._turn_around_free_roam_now()
+        if ride.crossing is None:
             return False
         if not ride.select_option(number):
             return False
         crossing = ride.crossing
-        if number == 0:
-            label = "Turn around"
-            desc = "Turn around"
-        else:
-            opt = crossing.options[number - 1] if number - 1 < len(crossing.options) else None
-            label = opt.label if opt and opt.label else "way"
-            desc = f"Way {number} ({label})"
+        opt = crossing.options[number - 1] if number - 1 < len(crossing.options) else None
+        label = opt.label if opt and opt.label else "way"
+        desc = f"Way {number} ({label})"
         self.free_roam_status_var.set(f"Free-Roam: next junction -> {desc}")
         self._log(f"Free-Roam junction choice set: {desc} (may be changed before junction).", "ok")
         # Show the rider's selection for 2 seconds in a big font at the top of
@@ -3430,7 +3481,8 @@ class DaumApp(tk.Tk):
             default = crossing.default_number
             kind = "rider" if crossing.overridden else "auto"
             lines = [f"Next junction: {kind} choice {choice} (default {default})"]
-            lines.append("0: Turn around" + ("  [selected]" if choice == 0 else ""))
+            lines.append("0: Turn around (immediate)" +
+                         ("  [selected]" if choice == 0 else ""))
             for opt in crossing.options:
                 mark = "  [selected]" if opt.number == choice else ""
                 lines.append(f"{opt.number}: {opt.label or 'way'}{mark}")
@@ -5952,8 +6004,63 @@ class DaumApp(tk.Tk):
             self.gear_current_var.set(new)
             self._on_gear_changed()
 
+    def _zoom_gpx_map_by(self, delta: int) -> bool:
+        """Zoom the GPX-route OSM map one level in/out (keyboard shortcut)."""
+        if self.gpx_route is None:
+            return False
+        old_zoom = int(getattr(self, "gpx_map_zoom", 13))
+        new_zoom = max(2, min(17, old_zoom + int(delta)))
+        if new_zoom == old_zoom:
+            return False
+        if self.gpx_map_center is None:
+            bounds = self._gpx_bounds()
+            if not bounds:
+                return False
+            self.gpx_map_center = (
+                (bounds[0] + bounds[2]) / 2.0, (bounds[1] + bounds[3]) / 2.0
+            )
+        self.gpx_map_zoom = new_zoom
+        self.gpx_map_auto_zoom = False
+        if hasattr(self, "gpx_zoom_combo"):
+            self.gpx_zoom_combo.set(str(new_zoom))
+        self._map_render_key = None
+        self._draw_gpx_map(force_full=True)
+        return True
+
+    def _zoom_free_roam_map_by(self, delta: int) -> bool:
+        """Zoom the Free-Roam OSM map one level in/out (keyboard shortcut)."""
+        if self.free_roam_network is None:
+            return False
+        if self._free_roam_map_params() is None:
+            return False
+        old_zoom = int(getattr(self, "_fr_map_zoom", 16))
+        new_zoom = max(2, min(17, old_zoom + int(delta)))
+        if new_zoom == old_zoom:
+            return False
+        if hasattr(self, "fr_zoom_combo"):
+            self.fr_zoom_combo.set(str(new_zoom))
+        self._fr_map_render_key = None
+        self._draw_free_roam_map(force_full=True)
+        return True
+
+    def _zoom_map_shortcut(self, delta: int) -> bool:
+        """Numpad * / numpad / zoom the OSM map of the visible GPX/Free-Roam tab."""
+        try:
+            selected = str(self.notebook.select())
+        except Exception:
+            return False
+        if selected == str(getattr(self, "free_roam_tab", None)):
+            return self._zoom_free_roam_map_by(delta)
+        if selected == str(getattr(self, "gpx_tab", None)):
+            return self._zoom_gpx_map_by(delta)
+        return False
+
     def _on_gear_shortcut(self, event: "tk.Event") -> str:
-        """'+' / '-' = Gear +/- (numpad too), 0..9 = upcoming junction choice."""
+        """Keyboard shortcuts.
+
+        '+' / '-' (also numpad) = Gear +/-; numpad '*' / '/' = map zoom in/out;
+        '0' = immediate turn around in Free-Roam; 1..9 = upcoming junction choice.
+        """
         if (event.state or 0) & (0x4 | 0x8 | 0x20 | 0x40 | 0x80):
             return ""  # ignore Ctrl/Alt/Meta combinations
         key = (event.keysym or "").lower()
@@ -5969,6 +6076,17 @@ class DaumApp(tk.Tk):
         if key in ("minus", "kp_subtract") or char == "-":
             self._shift_gear(-1)
             return "break"
+        if key in ("kp_multiply", "asterisk") or char == "*":
+            self._zoom_map_shortcut(1)
+            return "break"
+        if key in ("kp_divide", "slash") or char == "/":
+            self._zoom_map_shortcut(-1)
+            return "break"
+        if key == "0":
+            ride = getattr(self, "free_roam_ride", None)
+            if ride is not None and self.free_roam_running:
+                self._turn_around_free_roam_now()
+                return "break"
         if key.isdigit() and len(key) == 1:
             ride = getattr(self, "free_roam_ride", None)
             if ride is not None and self.free_roam_running and ride.crossing is not None:
@@ -6807,11 +6925,13 @@ class DaumApp(tk.Tk):
         if bool(getattr(self, "gpx_center_map_var", None) and self.gpx_center_map_var.get()):
             self._maybe_center_map_on_position(self._current_gpx_position(), force=True)
             self._draw_gpx_map()
-            if self.free_roam_ride is not None and self._free_roam_tab_selected():
-                self._maybe_center_free_roam_on_position(
-                    self._free_roam_position(), force=True
-                )
-                self._draw_free_roam_map()
+            if self._free_roam_tab_selected():
+                # Re-center on the red crosshair position (live ride position,
+                # or the selected starting point before a ride starts).
+                pos = self._free_roam_crosshair_position()
+                if pos is not None:
+                    self._maybe_center_free_roam_on_position(pos, force=True)
+                    self._draw_free_roam_map(force_full=True)
 
     def _maybe_center_map_on_position(self, point, force: bool = False) -> None:
         """Recenter the OSM view when the rider drifts >10% off center.

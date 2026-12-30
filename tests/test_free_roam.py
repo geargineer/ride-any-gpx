@@ -323,6 +323,22 @@ class FreeRoamRideTests(_IoMixin, unittest.TestCase):
         self.assertLess(backward, -1.0)
         self.assertLess(abs(backward + forward), 4.0)
 
+    def test_turn_around_now_immediate_at_any_time(self) -> None:
+        net = self.make_network()
+        ride = FreeRoamRide(net, 47.0, 7.9995)
+        self.assertTrue(ride.advance(10.0))  # crossing preview is active
+        self.assertIsNotNone(ride.crossing)
+        way, direction, pos, traveled = ride.way_id, ride.direction, ride.pos_m, ride.traveled_m
+        self.assertTrue(ride.turn_around_now())
+        self.assertEqual(ride.way_id, way)
+        self.assertEqual(ride.direction, -direction)
+        self.assertAlmostEqual(ride.pos_m, pos)
+        self.assertAlmostEqual(ride.traveled_m, traveled)
+        self.assertIsNone(ride.crossing)
+        self.assertFalse(ride.waiting)
+        ride.advance(5.0)
+        self.assertLess(ride.pos_m, pos)  # now moving back the other way
+
     def test_samples_and_gpx_export(self) -> None:
         net = self.make_network()
         ride = FreeRoamRide(net, 47.0, 7.9995)

@@ -1174,6 +1174,21 @@ class FreeRoamRide:
         self._last_sample_m = -1e9
         return False
 
+    def turn_around_now(self) -> bool:
+        """Immediately reverse direction at the current position.
+
+        Can be triggered at any time while riding (shortcut ``0``): the rider
+        keeps the current position/way but travels back in the opposite
+        direction.  Any pending junction preview/selection is discarded.
+        """
+        with self._lock:
+            self.direction = -self.direction
+            self.crossing = None
+            self.waiting = False
+            self.last_junction_node = None
+            self._last_sample_m = -1e9
+            return True
+
     def skip_crossing(self) -> bool:
         """Dismiss the current junction preview (e.g. junction not visible).
 
