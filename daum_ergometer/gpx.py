@@ -374,24 +374,48 @@ def _elevations_from_srtm(coords: List[tuple[float, float]]) -> tuple[List[float
 def _elevations_from_open_meteo(coords: List[tuple[float, float]]) -> tuple[List[float], str]:
     """Batch elevation lookup from Open-Meteo / Copernicus DEM (stdlib only)."""
     import json
+    import time
     import urllib.parse
     import urllib.request
 
     values: List[Optional[float]] = []
-    for start in range(0, len(coords), 100):
+    total_chunks = (len(coords) + 99) // 100
+    for chunk_index, start in enumerate(range(0, len(coords), 100)):
         chunk = coords[start:start + 100]
         params = urllib.parse.urlencode({
             "latitude": ",".join(f"{lat:.6f}" for lat, _ in chunk),
             "longitude": ",".join(f"{lon:.6f}" for _, lon in chunk),
         })
         url = f"https://api.open-meteo.com/v1/elevation?{params}"
-        req = urllib.request.Request(url, headers={"User-Agent": ELEVATION_USER_AGENT})
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
+        payload = None
+        last_exc: Optional[Exception] = None
+        # Open-Meteo rate-limits bursts (HTTP 429).  Retry with exponential
+        # backoff instead of dropping all remaining nodes' elevations.
+        for attempt in range(4):
+            try:
+                req = urllib.request.Request(
+                    url, headers={"User-Agent": ELEVATION_USER_AGENT}
+                )
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                break
+            except Exception as exc:
+                last_exc = exc
+                code = getattr(exc, "code", None)
+                if attempt < 3 and (code is None or code in (429, 500, 502, 503, 504)):
+                    time.sleep(1.5 * (2 ** attempt))
+                    continue
+                raise
+        if payload is None:
+            raise last_exc if last_exc is not None else RuntimeError("no elevation response")
         vals = payload.get("elevation")
         if not isinstance(vals, list) or len(vals) != len(chunk):
             raise ValueError(f"unexpected elevation response: {payload}")
         values.extend(float(v) if v is not None else None for v in vals)
+        # Gentle pacing between batches avoids triggering the rate limit when
+        # many OSM nodes along a route are enriched in the background.
+        if chunk_index + 1 < total_chunks:
+            time.sleep(0.2)
 
     # Fill any null values (e.g. outside the DEM) from nearest valid value.
     for i, v in enumerate(values):

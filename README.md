@@ -47,7 +47,11 @@ tested without a bike.
   - Loads ridable ways from the Overpass API with a 7-day disk cache; around
     the GPX start and automatically prefetched along the GPX route / around
     the rider (merged while riding). Missing node elevations are filled from
-    the shared Open-Meteo / Copernicus DEM elevation lookup (cached locally).
+    the shared Open-Meteo / Copernicus DEM elevation lookup (cached locally,
+    with pacing and retry/backoff). If the elevation service is still
+    unavailable, remaining OSM nodes are interpolated along the road network
+    from known/GPX elevations instead of being treated as 0 m, so altitude
+    and grade stay continuous.
   - Configurable allowed highway types (default: `primary`, `secondary`,
     `tertiary`, `unclassified`, `service`, `cycleway`) and a Free-Roam way
     highlight color (default light blue `#8fd3ff`), plus a separate GPX route

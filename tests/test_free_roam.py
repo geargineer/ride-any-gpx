@@ -398,6 +398,41 @@ class FreeRoamRideTests(_IoMixin, unittest.TestCase):
         self.assertAlmostEqual(point.lat, ride.position().lat)
 
 
+class ElevationFallbackTests(unittest.TestCase):
+    def test_missing_node_elevations_are_interpolated_not_zero(self) -> None:
+        m_per_lon = 111320.0 * math.cos(math.radians(47.0))
+        # ~100 m node spacing, 2 % climb; middle nodes have no elevation.
+        nodes = {
+            i: OsmNode(i, 47.0, 8.0 + i * 100.0 / m_per_lon,
+                       ele=None if i in (1, 2, 3) else 100.0 + 2.0 * i)
+            for i in range(5)
+        }
+        net = OsmNetwork(nodes, {1: OsmWay(1, "secondary", [0, 1, 2, 3, 4])},
+                         ["secondary"])
+        for node in net.nodes.values():
+            self.assertIsNotNone(node.ele)
+            self.assertGreater(node.ele, 90.0)
+        mid = net.point_on_way(1, net.way_length_m(1) / 2.0)
+        self.assertIsNotNone(mid)
+        self.assertAlmostEqual(mid[2], 104.0, delta=1.0)
+
+        ride = FreeRoamRide(net, 47.0, 8.0 + 10.0 / m_per_lon)
+        self.assertGreater(ride.position(with_grade=False).ele, 90.0)
+        self.assertAlmostEqual(ride.grade_pct(500.0), 2.0, delta=0.3)
+
+    def test_unavailable_dem_leaves_none_instead_of_fake_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            nodes = {1: OsmNode(1, 47.0, 8.0), 2: OsmNode(2, 47.0, 8.001)}
+
+            def failing_fetcher(coords):
+                raise RuntimeError("HTTP 429 Too Many Requests")
+
+            source = enrich_node_elevations(nodes, cache_dir=tmp, fetcher=failing_fetcher)
+            self.assertIsNone(nodes[1].ele)
+            self.assertIsNone(nodes[2].ele)
+            self.assertIn("unavailable", source)
+
+
 class CrossingVisibilityTests(unittest.TestCase):
     """Only the single next junction ahead, and only while visible on the map."""
 

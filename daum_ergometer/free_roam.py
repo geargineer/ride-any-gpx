@@ -392,15 +392,21 @@ def enrich_node_elevations(
         from .gpx import _elevations_from_open_meteo
         fetcher = _elevations_from_open_meteo
     source = "Open-Meteo / Copernicus DEM"
+    fetched_any = False
     for start in range(0, len(missing), 100):
         chunk = missing[start:start + 100]
         try:
             values, source = fetcher([(n.lat, n.lon) for n, _ in chunk])
         except Exception:
             break
+        fetched_any = True
         for (node, key), value in zip(chunk, values):
             node.ele = float(value)
             cache[key] = float(value)
+        if start + 100 < len(missing):
+            time.sleep(0.15)
+    if not fetched_any:
+        source = "unresolved (DEM unavailable)"
     try:
         tmp = elev_cache_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -507,7 +513,99 @@ class OsmNetwork:
         self.elevation_source = elevation_source
         self._way_s: Dict[int, List[float]] = {}
         self._node_ways: Dict[int, List[Tuple[int, int]]] = {}
+        self._fallback_ele = 0.0
         self._rebuild()
+        self.fill_missing_elevations()
+
+    def fill_missing_elevations(self) -> int:
+        """Interpolate elevations for nodes left without one (e.g. DEM failure).
+
+        A missing elevation must never silently become ``0 m`` sea level: that
+        made Free-Roam altitude drop to zero and the grade explode.  Missing
+        nodes are filled by iterative averaging from neighbouring known nodes
+        along the OSM ways; disconnected leftovers get the nearest known or
+        the network mean elevation.
+        """
+        known_vals = [float(n.ele) for n in self.nodes.values() if n.ele is not None]
+        self._fallback_ele = (sum(known_vals) / len(known_vals)) if known_vals else 0.0
+        missing_ids = {nid for nid, n in self.nodes.items() if n.ele is None}
+        if not missing_ids:
+            return 0
+        if not known_vals:
+            # Nothing to interpolate from; keep them unknown so a later merge
+            # or prefetch with real elevations can fill them.
+            return 0
+
+        neighbors: Dict[int, List[int]] = {}
+        for way in self.ways.values():
+            ns = [nid for nid in way.nodes if nid in self.nodes]
+            for a, b in zip(ns, ns[1:]):
+                if a == b:
+                    continue
+                neighbors.setdefault(a, []).append(b)
+                neighbors.setdefault(b, []).append(a)
+
+        values: Dict[int, float] = {
+            nid: float(n.ele) for nid, n in self.nodes.items() if n.ele is not None
+        }
+        pending = set(missing_ids)
+        for _ in range(400):
+            updates: Dict[int, float] = {}
+            for nid in pending:
+                ns = neighbors.get(nid)
+                if not ns:
+                    continue
+                vals = [values[j] for j in ns if j in values]
+                if vals:
+                    avg = sum(vals) / len(vals)
+                    previous = values.get(nid)
+                    if previous is None or abs(avg - previous) > 0.01:
+                        updates[nid] = avg
+            if not updates:
+                break
+            values.update(updates)
+        pending = {nid for nid in missing_ids if nid not in values}
+
+        if pending:
+            # Disconnected component without any known node: use the nearest
+            # known node elevation from a coarse spatial grid, else network mean.
+            cell = 0.002
+            grid: Dict[Tuple[int, int], List[Tuple[float, float, float]]] = {}
+            for nid, val in values.items():
+                node = self.nodes.get(nid)
+                if node is None:
+                    continue
+                key = (int(math.floor(node.lat / cell)), int(math.floor(node.lon / cell)))
+                grid.setdefault(key, []).append((node.lat, node.lon, val))
+            for nid in pending:
+                node = self.nodes[nid]
+                gx = int(math.floor(node.lat / cell))
+                gy = int(math.floor(node.lon / cell))
+                cos_lat = max(0.2, math.cos(math.radians(node.lat)))
+                best: Optional[float] = None
+                best_d2 = float("inf")
+                for radius in range(0, 12):
+                    for dx in range(-radius, radius + 1):
+                        for dy in range(-radius, radius + 1):
+                            if max(abs(dx), abs(dy)) != radius:
+                                continue
+                            for klat, klon, val in grid.get((gx + dx, gy + dy), ()):
+                                d2 = ((klat - node.lat) ** 2
+                                      + ((klon - node.lon) * cos_lat) ** 2)
+                                if d2 < best_d2:
+                                    best_d2 = d2
+                                    best = val
+                    if best is not None:
+                        break
+                values[nid] = best if best is not None else self._fallback_ele
+
+        updated = 0
+        for nid in missing_ids:
+            val = values.get(nid)
+            if val is not None:
+                self.nodes[nid].ele = float(val)
+                updated += 1
+        return updated
 
     def _rebuild(self) -> None:
         self._way_s.clear()
@@ -558,6 +656,7 @@ class OsmNetwork:
         if elevation_source and not self.elevation_source:
             self.elevation_source = elevation_source
         self._rebuild()
+        self.fill_missing_elevations()
         return added
 
     def allowed_way_list(self) -> List[OsmWay]:
@@ -632,8 +731,8 @@ class OsmNetwork:
                 b = self.nodes.get(way.nodes[i])
                 if a is None or b is None:
                     return None
-                ea = a.ele if a.ele is not None else 0.0
-                eb = b.ele if b.ele is not None else 0.0
+                ea = a.ele if a.ele is not None else self._fallback_ele
+                eb = b.ele if b.ele is not None else self._fallback_ele
                 return (a.lat + (b.lat - a.lat) * t,
                         a.lon + (b.lon - a.lon) * t,
                         ea + (eb - ea) * t)
