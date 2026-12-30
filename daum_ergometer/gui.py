@@ -441,6 +441,8 @@ class DaumApp(tk.Tk):
         self._fr_prefetch_failures = 0
         self._fr_gpx_map_mode = True
         self._fr_choice_toast: Optional[dict] = None
+        self._fr_dead_end_announced = False
+        self._fr_auto_paused_dead_end = False
         self._fr_start_distance_km = 0.0
         self._fr_recorder_started = False
         self._fr_virtual_started = False
@@ -3100,6 +3102,8 @@ class DaumApp(tk.Tk):
         self._fr_last_grade_pct = 0.0
         self._fr_view_auto_gpx = False
         self._fr_prefetch_failures = 0
+        self._fr_dead_end_announced = False
+        self._fr_auto_paused_dead_end = False
         self._fr_gpx_route_left = True
         self._fr_gpx_dist_baseline = 0.0
         route = getattr(self, "gpx_route", None)
@@ -3186,6 +3190,40 @@ class DaumApp(tk.Tk):
             self.free_roam_last_applied_watts = watts
             self.free_roam_last_apply_time = now
 
+    def _handle_free_roam_dead_end(self) -> None:
+        """At a true dead end: stay put, never auto-turn; stop the virtual rider."""
+        ride = self.free_roam_ride
+        if ride is None or not getattr(ride, "at_dead_end", False):
+            return
+        if not self._fr_dead_end_announced:
+            self._fr_dead_end_announced = True
+            self.free_roam_status_var.set(
+                "Free-Roam: dead end - press 0 to turn around"
+            )
+            self._log(
+                "Free-Roam: dead end reached - press 0 to turn around.", "info"
+            )
+            self._fr_choice_toast = {
+                "text": "Dead end - press 0 to turn around",
+                "until": time.monotonic() + 3.0,
+            }
+            try:
+                self.after(3050, self._draw_free_roam_map)
+            except Exception:
+                pass
+        if self.virtual_mode and not self.free_roam_paused:
+            # Stop the virtual pedalling so speed/power no longer run while
+            # the map position cannot progress.
+            self.free_roam_paused = True
+            self._fr_auto_paused_dead_end = True
+            self.free_roam_last_applied_watts = 0
+            self._virtual_submit("pause_ride")
+            self.fr_pause_button.config(text="Resume")
+        if self._free_roam_tab_selected():
+            self._refresh_free_roam_info()
+            self._refresh_free_roam_live_values()
+            self._draw_free_roam_map()
+
     def _update_free_roam_from_data(self, data: RunData) -> None:
         ride = self.free_roam_ride
         if ride is None or not self.free_roam_running or self.free_roam_paused:
@@ -3210,6 +3248,11 @@ class DaumApp(tk.Tk):
         new_crossing_node = ride.crossing.node_id if ride.crossing is not None else None
         if new_crossing_node != prev_crossing_node:
             self._update_free_roam_crossing_ui()
+        if getattr(ride, "at_dead_end", False):
+            self._handle_free_roam_dead_end()
+        elif self._fr_dead_end_announced:
+            self._fr_dead_end_announced = False
+            self._fr_auto_paused_dead_end = False
         if self.virtual_mode:
             watts = int(round(float(data.power_w)))
             self.target_watts = watts
@@ -3350,6 +3393,13 @@ class DaumApp(tk.Tk):
     def _pause_resume_free_roam(self) -> None:
         if not self.free_roam_running:
             return
+        if self.free_roam_paused and self._fr_auto_paused_dead_end:
+            ride = self.free_roam_ride
+            if ride is not None and getattr(ride, "at_dead_end", False):
+                self.free_roam_status_var.set(
+                    "Free-Roam: dead end - press 0 to turn around"
+                )
+                return
         self.free_roam_paused = not self.free_roam_paused
         self.fr_pause_button.config(text="Resume" if self.free_roam_paused else "Pause")
         if self.virtual_mode:
@@ -3374,6 +3424,8 @@ class DaumApp(tk.Tk):
             self.control_label.config(text="not in control", fg=MUTED)
         self.free_roam_running = False
         self.free_roam_paused = False
+        self._fr_dead_end_announced = False
+        self._fr_auto_paused_dead_end = False
         if self.free_roam_ride is not None:
             try:
                 with self.free_roam_ride._lock:
@@ -3404,6 +3456,15 @@ class DaumApp(tk.Tk):
             return False
         ride.turn_around_now()
         self._fr_last_frame_time = time.monotonic()
+        self._fr_dead_end_announced = False
+        if self._fr_auto_paused_dead_end:
+            # The virtual rider was paused at the dead end; turning around
+            # resumes it riding back the other way.
+            self._fr_auto_paused_dead_end = False
+            self.free_roam_paused = False
+            self.fr_pause_button.config(text="Pause")
+            if self.virtual_mode:
+                self._virtual_submit("resume_ride")
         self.free_roam_status_var.set("Free-Roam: turning around (0)")
         self._log("Free-Roam: turned around immediately (0).", "ok")
         self._fr_choice_toast = {
@@ -4483,6 +4544,8 @@ class DaumApp(tk.Tk):
         if self.free_roam_running:
             self.free_roam_running = False
             self.free_roam_paused = False
+            self._fr_dead_end_announced = False
+            self._fr_auto_paused_dead_end = False
             self._fr_virtual_started = False
             self._fr_recorder_started = False
             self.fr_pause_button.config(text="Pause")

@@ -251,10 +251,33 @@ class FreeRoamRideTests(_IoMixin, unittest.TestCase):
             ride.advance(10.0)
             self.assertIsNone(ride.crossing)
         self.assertEqual(ride.direction, 1)       # no automatic turn-around
+        self.assertTrue(ride.at_dead_end)
         self.assertAlmostEqual(ride.pos_m, dead.way_length_m(10), delta=0.2)
         # Turning around remains an explicit rider action (key 0).
         self.assertTrue(ride.turn_around_now())
         self.assertEqual(ride.direction, -1)
+        self.assertFalse(ride.at_dead_end)
+
+    def test_reverse_leg_of_curved_way_is_not_numbered(self) -> None:
+        nodes = {
+            1: OsmNode(1, 47.0, 7.9990, ele=100.0),
+            2: OsmNode(2, 47.0, 8.0000, ele=100.0),
+            3: OsmNode(3, 47.00015, 8.00015, ele=100.0),  # curve at the end
+            4: OsmNode(4, 47.00030, 8.0020, ele=100.0),
+        }
+        ways = {
+            10: OsmWay(10, "secondary", [1, 2, 3], name="Curve"),
+            20: OsmWay(20, "secondary", [3, 4], name="Out"),
+        }
+        net = OsmNetwork(nodes, ways, ["secondary"])
+        ride = FreeRoamRide(net, 47.0, 7.9995)
+        ride._refresh_crossing(3)
+        self.assertIsNotNone(ride.crossing)
+        self.assertTrue(ride.crossing.options)
+        for opt in ride.crossing.options:
+            # The reverse leg back along the current way must never be a
+            # numbered option (only 0 = turn around).
+            self.assertFalse(opt.way_id == 10 and opt.direction == -1)
 
     def test_hairpin_continuation_at_way_end_is_taken_silently(self) -> None:
         # Way 10 ends at node 2; way 20 continues from node 2 back around a

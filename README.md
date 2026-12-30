@@ -473,7 +473,10 @@ moves more than 10% off-center.
    and `0` is never auto-selected. The ride continues ahead on the current
    way (or, at a way end with a physical extreme-angle/hairpin continuation,
    silently follows that continuation). At a true dead end the ride does not
-   auto-turn; press **0** explicitly to turn around. Before reaching the
+   auto-turn; press **0** explicitly to turn around. With **VIRTUAL RIDER**
+   the pedalling pauses at a true dead end (speed/power stop instead of
+   running against a frozen map), and pressing **0** turns around and
+   resumes the virtual ride. Before reaching the
    junction press a number key **1..N** or
    click the numbered button to override this default; you can change your
    mind and enter another number any time before the junction, and the

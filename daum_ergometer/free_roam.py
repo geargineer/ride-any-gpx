@@ -803,10 +803,9 @@ class OsmNetwork:
                 if key in seen:
                     continue
                 seen.add(key)
-                if (not exclude_uturn_angle and incoming_way_id is not None
-                        and incoming_direction is not None
+                if (incoming_way_id is not None and incoming_direction is not None
                         and wid == incoming_way_id and direction == -incoming_direction):
-                    continue  # exact reverse of the incoming way
+                    continue  # exact reverse of the incoming way is always option 0
                 heading = _bearing(node.lat, node.lon, other.lat, other.lon)
                 delta = _cw_delta(current_heading_deg, heading)
                 if exclude_uturn_angle and 165.0 <= delta <= 195.0:
@@ -865,7 +864,10 @@ class OsmNetwork:
                     break
                 prev = coords[-2] if len(coords) >= 2 else coords[0]
                 heading = _bearing(prev[0], prev[1], coords[-1][0], coords[-1][1])
-                crossing = self.crossing_options(end_node, heading)
+                crossing = self.crossing_options(
+                    end_node, heading, incoming_way_id=cur_way,
+                    incoming_direction=cur_dir,
+                )
                 if not crossing.options:
                     break
                 opt_number = 1
@@ -897,7 +899,10 @@ class OsmNetwork:
             if self.is_decision_node(nid):
                 prev = coords[-2] if len(coords) >= 2 else coords[0]
                 heading = _bearing(prev[0], prev[1], node.lat, node.lon)
-                crossing = self.crossing_options(nid, heading)
+                crossing = self.crossing_options(
+                    nid, heading, incoming_way_id=cur_way,
+                    incoming_direction=cur_dir,
+                )
                 if crossing.options:
                     opt_number = 1
                     if choice_fn is not None:
@@ -994,6 +999,7 @@ class FreeRoamRide:
         self.samples: List[FreeRoamSample] = []
         self.crossing: Optional[Crossing] = None
         self.waiting = False
+        self.at_dead_end = False
         self.last_junction_node: Optional[int] = None
         self._last_sample_m = -1e9
         self._lock = threading.RLock()
@@ -1168,10 +1174,17 @@ class FreeRoamRide:
             return True
 
     def _refresh_crossing(self, node_id: int) -> None:
-        heading = self.heading_deg()
+        # Use the direction of the current way arriving AT the junction node,
+        # not a look-ahead from the current position: on short/curved ways the
+        # look-ahead heading can be wrong and would expose the way back as a
+        # numbered option instead of the U-turn (0).
+        heading = self._node_incoming_heading(node_id)
+        if heading is None:
+            heading = self.heading_deg()
         prev = self.crossing
         crossing = self.network.crossing_options(
-            node_id, heading, incoming_way_id=self.way_id
+            node_id, heading, incoming_way_id=self.way_id,
+            incoming_direction=self.direction,
         )
         # Preserve a rider override while still approaching the same junction
         # (e.g. when OSM ways are merged in the background).
@@ -1240,6 +1253,16 @@ class FreeRoamRide:
         crossing.selected_number = best.number
         return crossing
 
+    def _is_stopped_at_dead_end(self) -> bool:
+        way = self.network.ways.get(self.way_id)
+        s = self.network._way_s.get(self.way_id)
+        if way is None or not s or len(s) != len(way.nodes):
+            return False
+        end_node = way.nodes[-1] if self.direction > 0 else way.nodes[0]
+        end_pos = s[-1] if self.direction > 0 else 0.0
+        return (abs(self.pos_m - end_pos) <= 0.75
+                and self.last_junction_node == end_node)
+
     def _move_along(self, distance_m: float) -> None:
         distance_m = max(0.0, float(distance_m))
         if distance_m <= 0.0:
@@ -1252,7 +1275,10 @@ class FreeRoamRide:
         self.pos_m = new_pos
         # At a dead end (no continuation) the position clamps; don't keep
         # accumulating distance while the marker cannot move.
-        self.traveled_m += abs(new_pos - old_pos)
+        moved = abs(new_pos - old_pos)
+        self.traveled_m += moved
+        if moved > 0.01:
+            self.at_dead_end = False
 
     def _apply_choice(self, crossing: Crossing, number: int) -> bool:
         """Apply 0 (U-turn) or 1..N (way) at the crossing's junction."""
@@ -1272,6 +1298,7 @@ class FreeRoamRide:
                 self.last_junction_node = node_id
                 self.crossing = None
                 self.waiting = False
+                self.at_dead_end = False
                 self._last_sample_m = -1e9
                 return True
         # number == 0: turn around on the current way
@@ -1279,6 +1306,7 @@ class FreeRoamRide:
         self.last_junction_node = None
         self.crossing = None
         self.waiting = False
+        self.at_dead_end = False
         self._last_sample_m = -1e9
         return True
 
@@ -1286,8 +1314,8 @@ class FreeRoamRide:
         """Ride on through an ignored (invisible) decision node without stopping.
 
         Mid-way junctions are simply passed on the current way; at a way end the
-        straight-ahead continuation (option 1) is taken automatically, or the
-        ride turns around at a true dead end.
+        straight-ahead continuation (option 1) is taken automatically.  Empty
+        option junctions are ignored (never auto-turned).
         """
         way = self.network.ways.get(self.way_id)
         s = self.network._way_s.get(self.way_id)
@@ -1306,7 +1334,8 @@ class FreeRoamRide:
             self.last_junction_node = node_id
             return False
         crossing = self.network.crossing_options(
-            node_id, heading, incoming_way_id=self.way_id
+            node_id, heading, incoming_way_id=self.way_id,
+            incoming_direction=self.direction,
         )
         if crossing.options:
             if not self._apply_choice(crossing, 1):
@@ -1321,9 +1350,11 @@ class FreeRoamRide:
             if not self._apply_choice(fallback, fallback.selected_number or 1):
                 self.crossing = None
                 self.last_junction_node = node_id
+                self.at_dead_end = True
         else:
             self.crossing = None
             self.last_junction_node = node_id
+            self.at_dead_end = True
         return False
 
     def turn_around_now(self) -> bool:
@@ -1337,6 +1368,7 @@ class FreeRoamRide:
             self.direction = -self.direction
             self.crossing = None
             self.waiting = False
+            self.at_dead_end = False
             self.last_junction_node = None
             self._last_sample_m = -1e9
             return True
@@ -1424,8 +1456,10 @@ class FreeRoamRide:
                                         fallback, fallback.selected_number or 1
                                     ):
                                         self.last_junction_node = node_id
+                                        self.at_dead_end = True
                                 else:
                                     self.last_junction_node = node_id
+                                    self.at_dead_end = True
                         elif crossing is None or not self._apply_choice(crossing, crossing.choice):
                             self.crossing = None
                             self.last_junction_node = node_id
@@ -1438,6 +1472,7 @@ class FreeRoamRide:
                 self._move_along(remaining)
                 remaining = 0.0
                 break
+            self.at_dead_end = self._is_stopped_at_dead_end()
             self._record_sample(power_w, cadence_rpm, heart_rate, speed_kmh, grade_pct)
             return self.crossing is not None
 
