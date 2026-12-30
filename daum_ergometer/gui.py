@@ -2349,7 +2349,13 @@ class DaumApp(tk.Tk):
         if ride is not None and self.free_roam_running and ride.crossing is not None:
             try:
                 with ride._lock:
-                    ride._refresh_crossing(ride.crossing.node_id)
+                    node_id = ride.crossing.node_id
+                    ride._refresh_crossing(node_id)
+                    if ride.crossing is not None and not ride.crossing.options:
+                        # A junction with only "0" left is ignored completely.
+                        ride.crossing = None
+                        if ride._way_continues_past(node_id):
+                            ride.last_junction_node = node_id
             except Exception:
                 pass
             self._update_free_roam_crossing_ui()
@@ -2664,7 +2670,9 @@ class DaumApp(tk.Tk):
             # is visible in the current map view. 1..N are clockwise options,
             # 0 = turn around.  The selected (or automatic default) option is
             # highlighted; the rider can still change it before the junction.
-            crossing = ride.crossing if self.free_roam_running else None
+            crossing = (ride.crossing
+                        if (self.free_roam_running and ride.crossing is not None
+                            and ride.crossing.options) else None)
             if crossing is not None and self._fr_node_visible(crossing.node_id):
                 node = net.nodes.get(crossing.node_id)
                 if node is not None:
@@ -3455,7 +3463,10 @@ class DaumApp(tk.Tk):
     def _update_free_roam_crossing_ui(self) -> None:
         ride = self.free_roam_ride
         frame = getattr(self, "fr_crossing_buttons_frame", None)
-        crossing = ride.crossing if (ride is not None and self.free_roam_running) else None
+        crossing = (ride.crossing
+                    if (ride is not None and self.free_roam_running
+                        and ride.crossing is not None and ride.crossing.options)
+                    else None)
         count = 0 if crossing is None else len(crossing.options)
         node_id = crossing.node_id if crossing is not None else None
         prev_key = (getattr(self, "_fr_crossing_node", None), self._fr_crossing_choice_count)
@@ -3556,7 +3567,9 @@ class DaumApp(tk.Tk):
         way = ride.network.ways.get(ride.way_id)
         highway = way.highway if way else "-"
         name = (way.name or highway) if way else "-"
-        crossing = ride.crossing if self.free_roam_running else None
+        crossing = (ride.crossing
+                    if (self.free_roam_running and ride.crossing is not None
+                        and ride.crossing.options) else None)
         if crossing is not None:
             sel_txt = f"{crossing.choice} ({'rider' if crossing.overridden else 'auto'})"
             choices = ", ".join(

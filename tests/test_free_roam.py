@@ -236,7 +236,8 @@ class FreeRoamRideTests(_IoMixin, unittest.TestCase):
         self.assertEqual(ride.way_id, 20)
         self.assertEqual(ride.direction, -1)  # north toward node 4
 
-        # Dead end (way 10 only): no option -> default 0 (turn around).
+        # Dead end (way 10 only): no selectable way -> no 0-only junction is
+        # shown.  At the true way end the ride turns back silently.
         dead_nodes = {
             1: OsmNode(1, 47.0, 7.9990, ele=100.0),
             2: OsmNode(2, 47.0, 8.0000, ele=100.0),
@@ -244,10 +245,8 @@ class FreeRoamRideTests(_IoMixin, unittest.TestCase):
         dead = OsmNetwork(dead_nodes, {10: OsmWay(10, "secondary", [1, 2])},
                           ["secondary"])
         ride = FreeRoamRide(dead, 47.0, 7.9995)
-        self.assertTrue(ride.advance(10.0))
-        self.assertEqual(ride.crossing.options, [])
-        self.assertEqual(ride.crossing.default_number, 0)
-        self.assertEqual(ride.crossing.choice, 0)
+        self.assertFalse(ride.advance(10.0))
+        self.assertIsNone(ride.crossing)
         for _ in range(10):
             if ride.direction < 0:
                 break
@@ -255,6 +254,38 @@ class FreeRoamRideTests(_IoMixin, unittest.TestCase):
         self.assertEqual(ride.direction, -1)
         self.assertIsNone(ride.crossing)
         self.assertFalse(ride.waiting)
+
+    def test_empty_option_junction_is_ignored_and_ride_goes_ahead(self) -> None:
+        # Current way 10 bends back sharply at node 2 (so its forward leg is
+        # excluded as U-turn) and way 20 enters node 2 one-way in the travel
+        # direction (no outgoing leg) => junction with only "0" (no options).
+        # It must be ignored: the ride stays on way 10 and goes ahead.
+        nodes = {
+            1: OsmNode(1, 47.0, 7.9990, ele=100.0),
+            2: OsmNode(2, 47.0, 8.0000, ele=100.0),
+            3: OsmNode(3, 47.0, 7.9999, ele=100.0),
+            4: OsmNode(4, 47.0, 7.9989, ele=100.0),
+            5: OsmNode(5, 47.0, 7.9979, ele=100.0),
+            6: OsmNode(6, 47.0005, 8.0000, ele=100.0),
+        }
+        ways = {
+            10: OsmWay(10, "secondary", [1, 2, 3, 4, 5], name="Bent"),
+            20: OsmWay(20, "cycleway", [6, 2], name="OneWayIn", oneway=True),
+        }
+        net = OsmNetwork(nodes, ways, ["secondary", "cycleway"])
+        ride = FreeRoamRide(net, 47.0, 7.9995)
+        self.assertEqual(ride.way_id, 10)
+        self.assertEqual(ride.direction, 1)
+        # Show that this node really has no selectable options.
+        heading = ride.heading_deg()
+        crossing = net.crossing_options(2, heading, incoming_way_id=10)
+        self.assertEqual(crossing.options, [])
+        for _ in range(4):
+            self.assertFalse(ride.advance(10.0))
+            self.assertIsNone(ride.crossing)   # never shown as 0-only junction
+        self.assertEqual(ride.way_id, 10)      # stayed on current way
+        self.assertEqual(ride.direction, 1)    # did NOT turn around
+        self.assertGreater(ride.pos_m, net.node_distance_on_way(10, 2))
 
     def test_override_before_junction_and_change_mind(self) -> None:
         net = self.make_network()

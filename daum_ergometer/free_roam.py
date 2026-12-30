@@ -1018,6 +1018,18 @@ class FreeRoamRide:
                 return 0.0
             return gaussian_grade_pct(pts, cur_d, window_m)
 
+    def _way_continues_past(self, node_id: int) -> bool:
+        """True if the current way itself continues beyond ``node_id``."""
+        way = self.network.ways.get(self.way_id)
+        if way is None:
+            return False
+        try:
+            idx = way.nodes.index(node_id)
+        except ValueError:
+            return False
+        nxt = idx + (1 if self.direction >= 0 else -1)
+        return 0 <= nxt < len(way.nodes)
+
     def _next_decision(self) -> Tuple[Optional[int], float]:
         way = self.network.ways.get(self.way_id)
         if way is None:
@@ -1241,6 +1253,14 @@ class FreeRoamRide:
                 if visible and dist <= self.approach_m:
                     if self.crossing is None or self.crossing.node_id != node_id:
                         self._refresh_crossing(node_id)
+                    if self.crossing is not None and not self.crossing.options:
+                        # Only "0" (turn around) would be available: this is
+                        # not a usable junction.  Do not show it as a crossing;
+                        # if the current way continues, simply ride on past it.
+                        self.crossing = None
+                        if self._way_continues_past(node_id):
+                            self.last_junction_node = node_id
+                            continue
                 if remaining >= dist - 0.5:
                     step = max(0.0, dist - 0.5)
                     self._move_along(step)
@@ -1249,7 +1269,16 @@ class FreeRoamRide:
                         if self.crossing is None or self.crossing.node_id != node_id:
                             self._refresh_crossing(node_id)
                         crossing = self.crossing
-                        if crossing is None or not self._apply_choice(crossing, crossing.choice):
+                        if crossing is not None and not crossing.options:
+                            # No selectable ways (only 0): ignore the junction.
+                            self.crossing = None
+                            if self._way_continues_past(node_id):
+                                self.last_junction_node = node_id
+                            else:
+                                # True dead end: only turning back is possible;
+                                # do it silently without a 0-only junction.
+                                self._auto_pass_node(node_id)
+                        elif crossing is None or not self._apply_choice(crossing, crossing.choice):
                             self.crossing = None
                             self.last_junction_node = node_id
                     else:
