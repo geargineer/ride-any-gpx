@@ -46,7 +46,11 @@ tested without a bike.
     rider is then free to roam.
   - Loads ridable ways from the Overpass API with a 7-day disk cache; around
     the GPX start and automatically prefetched along the GPX route / around
-    the rider (merged while riding). Missing node elevations are filled from
+    the rider (merged while riding). The Overpass query also includes highway
+    ways connected to the boundary nodes of each area, so junctions at the
+    edge of a cached area are complete and are not mistaken for dead ends
+    (old cache files are refreshed automatically). Missing node elevations are
+    filled from
     the shared Open-Meteo / Copernicus DEM elevation lookup (cached locally,
     with pacing and retry/backoff). If the elevation service is still
     unavailable, remaining OSM nodes are interpolated along the road network

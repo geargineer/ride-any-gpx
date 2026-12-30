@@ -21,6 +21,7 @@ from daum_ergometer.free_roam import (
     OsmNode,
     OsmWay,
     apply_gpx_elevations,
+    build_overpass_query,
     enrich_node_elevations,
     fetch_osm_area,
     parse_overpass,
@@ -52,6 +53,15 @@ class _IoMixin:
 
 
 class OverpassTests(unittest.TestCase):
+    def test_overpass_query_includes_one_hop_boundary_ways(self) -> None:
+        # Ways sharing a node with the bbox ways must be fetched too, otherwise
+        # junctions at the edge of a cached area look like dead ends.
+        query = build_overpass_query(45.5703, 10.9925)
+        self.assertIn("->.a;", query)
+        self.assertIn("node(w.a)->.n;", query)
+        self.assertIn("way[highway](bn.n)->.b;", query)
+        self.assertIn("(.a; .b;);", query)
+
     def test_parse_overpass_nodes_and_ways(self) -> None:
         payload = {
             "elements": [
@@ -81,6 +91,7 @@ class OverpassTests(unittest.TestCase):
             cached = os.path.join(cache, f"area_{gx}_{gy}.json")
             with open(cached, "w", encoding="utf-8") as fh:
                 json.dump({
+                    "query_version": 2,
                     "nodes": {"1": {"lat": 47.0, "lon": 8.0, "ele": 400.0},
                               "2": {"lat": 47.0, "lon": 8.001, "ele": None}},
                     "ways": {"9": {"id": 9, "highway": "cycleway",

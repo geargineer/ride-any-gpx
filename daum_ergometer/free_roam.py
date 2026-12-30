@@ -43,6 +43,10 @@ OVERPASS_URLS: Tuple[str, ...] = (
 OVERPASS_USER_AGENT = "DaumErgometerFreeRoam/1.0 (+https://openstreetmap.org)"
 OSM_AREA_RADIUS_DEG = 0.009  # ~1 km north/south, ~0.7-1 km east/west
 CACHE_MAX_AGE_S = 7 * 24 * 3600
+# Version of the Overpass query/cache layout.  Version 2 also fetches highway
+# ways connected to the boundary nodes of the selected area, so junctions at
+# the area edge are not truncated into false dead ends.
+CACHE_VERSION = 2
 APPROACH_M = 40.0  # show numbered options when this close to a junction
 
 
@@ -249,8 +253,11 @@ def build_overpass_query(lat: float, lon: float, radius_deg: float = OSM_AREA_RA
     w = max(-180.0, lon - lon_pad)
     e = min(180.0, lon + lon_pad)
     return (
-        "[out:json][timeout:25];\n"
-        f"way[highway]({s:.6f},{w:.6f},{n:.6f},{e:.6f});\n"
+        "[out:json][timeout:35];\n"
+        f"way[highway]({s:.6f},{w:.6f},{n:.6f},{e:.6f})->.a;\n"
+        "node(w.a)->.n;\n"
+        "way[highway](bn.n)->.b;\n"
+        "(.a; .b;);\n"
         "(._;>;);\nout body;"
     )
 
@@ -313,6 +320,8 @@ def fetch_osm_area(
             if time.time() - os.path.getmtime(path) < CACHE_MAX_AGE_S:
                 with open(path, "r", encoding="utf-8") as fh:
                     data = json.load(fh)
+                if int(data.get("query_version", 1)) < CACHE_VERSION:
+                    raise ValueError("outdated OSM area cache layout")
                 nodes = {int(k): OsmNode(
                     id=int(k), lat=float(v["lat"]), lon=float(v["lon"]),
                     ele=v.get("ele"),
@@ -345,6 +354,7 @@ def fetch_osm_area(
     nodes, ways = parse_overpass(payload)
     data = {
         "fetched_at": time.time(),
+        "query_version": CACHE_VERSION,
         "nodes": {str(n.id): {"lat": n.lat, "lon": n.lon, "ele": n.ele}
                   for n in nodes.values()},
         "ways": {str(w.id): w.to_dict() for w in ways.values()},
