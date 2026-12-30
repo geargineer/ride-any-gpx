@@ -6082,15 +6082,43 @@ class DaumApp(tk.Tk):
         if key in ("kp_divide", "slash") or char == "/":
             self._zoom_map_shortcut(-1)
             return "break"
-        if key == "0":
+        # Digits: regular number row and numeric keypad (NumLock on gives
+        # KP_0..KP_9; NumLock off gives navigation keysyms like KP_Insert for
+        # keypad 0).  Map both to 0..9.
+        digit: Optional[int] = None
+        if len(key) == 1 and key.isdigit():
+            digit = int(key)
+        else:
+            numpad_digits = {
+                "kp_0": 0, "kp_insert": 0,
+                "kp_1": 1, "kp_end": 1,
+                "kp_2": 2, "kp_down": 2,
+                "kp_3": 3, "kp_next": 3,
+                "kp_4": 4, "kp_left": 4,
+                "kp_5": 5, "kp_begin": 5,
+                "kp_6": 6, "kp_right": 6,
+                "kp_7": 7, "kp_home": 7,
+                "kp_8": 8, "kp_up": 8,
+                "kp_9": 9, "kp_prior": 9,
+            }
+            digit = numpad_digits.get(key)
+            if (digit is None and len(char) == 1 and char.isdigit()
+                    and (key.startswith("kp") or key in (
+                        "insert", "end", "down", "next", "left",
+                        "begin", "right", "home", "up", "prior",
+                    ))):
+                # Some Tk/X11 layouts report the navigation keysym even with
+                # NumLock active; the character still identifies the digit.
+                digit = int(char)
+        if digit == 0:
             ride = getattr(self, "free_roam_ride", None)
             if ride is not None and self.free_roam_running:
                 self._turn_around_free_roam_now()
                 return "break"
-        if key.isdigit() and len(key) == 1:
+        elif digit is not None:
             ride = getattr(self, "free_roam_ride", None)
             if ride is not None and self.free_roam_running and ride.crossing is not None:
-                if self._choose_free_roam_way(int(key)):
+                if self._choose_free_roam_way(digit):
                     return "break"
         return ""
 

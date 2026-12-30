@@ -499,7 +499,8 @@ With **VIRTUAL RIDER** selected, **Start ride** uses the fixed cadence and gear
 rollouts from **Resistance Calculation** and applies the formula live using the
 current OSM grade. **+**, **-** (main keyboard or numpad) shift gears,
 numpad **\*** / **/** zoom the OSM map (also on the GPX route tab), **0**
-turns around immediately at any time in Free-Roam, and **1**..**9** override
+(number row or numeric keypad, NumLock on or off) turns around immediately
+at any time in Free-Roam, and **1**..**9** (number row or keypad) override
 the upcoming junction choice. OSM/Mapillary refresh rates, auto tile
 downloads, Mapillary token, webcam and IP-Radio all work here as on the GPX
 tab.
