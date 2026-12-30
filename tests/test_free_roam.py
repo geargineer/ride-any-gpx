@@ -416,6 +416,37 @@ class FreeRoamRideTests(_IoMixin, unittest.TestCase):
         self.assertLess(backward, -1.0)
         self.assertLess(abs(backward + forward), 4.0)
 
+    def test_lookahead_filter_removes_short_elevation_spike(self) -> None:
+        m_per_lon = 111320.0 * math.cos(math.radians(47.0))
+        # 5 % road, 25 m node spacing, one +10 m bad node at 150 m.
+        nodes = {
+            i: OsmNode(i, 47.0, 8.0 + i * 25.0 / m_per_lon,
+                       ele=100.0 + 0.05 * i * 25.0 + (10.0 if i == 6 else 0.0))
+            for i in range(25)
+        }
+        net = OsmNetwork(nodes, {1: OsmWay(1, "secondary", list(range(25)))},
+                         ["secondary"])
+        filtered = FreeRoamRide(net, 47.0, 8.0 + 80.0 / m_per_lon)
+        raw = FreeRoamRide(net, 47.0, 8.0 + 80.0 / m_per_lon,
+                           grade_lookahead_m=0.0)
+        self.assertGreater(raw.grade_pct(500.0), 5.5)
+        self.assertAlmostEqual(filtered.grade_pct(500.0), 5.0, delta=0.3)
+
+        # A real step-up that stays high is not removed by the filter.
+        held_nodes = {
+            i: OsmNode(i, 47.0, 8.0 + i * 25.0 / m_per_lon,
+                       ele=100.0 + 0.05 * i * 25.0 + (10.0 if i >= 4 else 0.0))
+            for i in range(25)
+        }
+        held = OsmNetwork(held_nodes,
+                          {1: OsmWay(1, "secondary", list(range(25)))},
+                          ["secondary"])
+        f2 = FreeRoamRide(held, 47.0, 8.0 + 80.0 / m_per_lon)
+        r2 = FreeRoamRide(held, 47.0, 8.0 + 80.0 / m_per_lon,
+                          grade_lookahead_m=0.0)
+        self.assertAlmostEqual(f2.grade_pct(500.0), r2.grade_pct(500.0), delta=0.2)
+        self.assertGreater(f2.grade_pct(500.0), 8.0)
+
     def test_turn_around_now_immediate_at_any_time(self) -> None:
         net = self.make_network()
         ride = FreeRoamRide(net, 47.0, 7.9995)

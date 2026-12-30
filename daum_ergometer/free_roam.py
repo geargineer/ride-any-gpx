@@ -14,6 +14,7 @@ import hashlib
 import json
 import math
 import os
+import statistics
 import threading
 import time
 import urllib.parse
@@ -48,6 +49,12 @@ CACHE_MAX_AGE_S = 7 * 24 * 3600
 # the area edge are not truncated into false dead ends.
 CACHE_VERSION = 2
 APPROACH_M = 40.0  # show numbered options when this close to a junction
+# Free-Roam grade artefact filter: a short elevation bump that returns to the
+# local trend before the next junction is treated as DEM/GPX-noise and ignored.
+GRADE_ARTEFACT_LOOKAHEAD_M = 150.0
+GRADE_ARTEFACT_SPIKE_M = 5.0
+GRADE_ARTEFACT_RETURN_M = 2.0
+GRADE_ARTEFACT_GRID_M = 8.0
 
 
 def default_osm_cache_dir() -> str:
@@ -978,6 +985,9 @@ class FreeRoamRide:
         start_heading_deg: Optional[float] = None,
         approach_m: float = APPROACH_M,
         crossing_visible: Optional[Callable[[int], bool]] = None,
+        grade_lookahead_m: float = GRADE_ARTEFACT_LOOKAHEAD_M,
+        grade_spike_m: float = GRADE_ARTEFACT_SPIKE_M,
+        grade_return_tol_m: float = GRADE_ARTEFACT_RETURN_M,
     ) -> None:
         if not network.allowed_way_list():
             raise ValueError("No ridable OSM ways available; enable more highway types or reload map data.")
@@ -986,6 +996,10 @@ class FreeRoamRide:
             raise ValueError("No ridable OSM way near the selected starting point.")
         self.network = network
         self.approach_m = max(10.0, float(approach_m))
+        # Look-ahead grade artefact filter parameters (0 lookahead = disabled).
+        self.grade_lookahead_m = max(0.0, float(grade_lookahead_m))
+        self.grade_spike_m = max(0.5, float(grade_spike_m))
+        self.grade_return_tol_m = max(0.2, float(grade_return_tol_m))
         # Optional predicate: only the single next decision node that is visible
         # in the current map view may trigger crossing choices.
         self.crossing_visible = crossing_visible
@@ -1068,6 +1082,116 @@ class FreeRoamRide:
             return None
         return number
 
+    def _next_junction_distance(self) -> Optional[float]:
+        node_id, dist = self._next_decision()
+        if node_id is None or not math.isfinite(dist):
+            return None
+        return max(0.0, float(dist))
+
+    def _filter_grade_profile_artefacts(
+        self, points: List[GpxPoint], cur_pos_distance: float, reach_m: float
+    ) -> List[GpxPoint]:
+        """Ignore short elevation bumps that return to the surrounding trend.
+
+        Uses the ridden profile behind the current position (up to the Gaussian
+        window) and the profile ahead only as far as the next junction.  A
+        robust Theil-Sen line is fitted to that window; a contiguous excursion
+        above the return tolerance whose peak exceeds the spike threshold and
+        which returns to the line before the next junction / look-ahead limit
+        is replaced by the baseline line.  Real climbs that do not return to
+        the previous trend are left untouched.
+        """
+        lookahead = self.grade_lookahead_m
+        if lookahead <= 0.0 or len(points) < 4:
+            return points
+        fwd_avail = points[-1].distance_m - cur_pos_distance
+        if fwd_avail <= 1.0:
+            return points
+        cap = min(lookahead, fwd_avail)
+        next_junction = self._next_junction_distance()
+        if next_junction is not None:
+            cap = min(cap, max(0.0, next_junction - 0.5))
+        if cap < 5.0:
+            return points
+        half = max(10.0, float(reach_m) - 40.0)
+        back_avail = cur_pos_distance - points[0].distance_m
+        back = min(half, max(0.0, back_avail))
+        start = cur_pos_distance - back
+        end = cur_pos_distance + cap
+        if end - start < 30.0:
+            return points
+
+        # Uniform resampling (8 m grid) for stable robust statistics.
+        step = GRADE_ARTEFACT_GRID_M
+        n = max(2, int(math.ceil((end - start) / step)))
+        step = (end - start) / n
+        xs = [start + i * step for i in range(n + 1)]
+        ys: List[float] = []
+        j = 0
+        last = len(points) - 1
+        for x in xs:
+            while j < last and points[j + 1].distance_m < x:
+                j += 1
+            a = points[j]
+            b = points[min(last, j + 1)]
+            if x <= a.distance_m:
+                ys.append(float(a.ele))
+            elif x >= b.distance_m:
+                ys.append(float(b.ele))
+            else:
+                ds = b.distance_m - a.distance_m
+                t = 0.0 if ds <= 1e-9 else (x - a.distance_m) / ds
+                ys.append(float(a.ele) + (float(b.ele) - float(a.ele)) * t)
+
+        # Robust linear baseline via Theil-Sen (median of pairwise slopes).
+        slopes: List[float] = []
+        m = len(xs)
+        for i in range(m):
+            xi, yi = xs[i], ys[i]
+            for k in range(i + 1, m):
+                dx = xs[k] - xi
+                if dx > step * 0.5:
+                    slopes.append((ys[k] - yi) / dx)
+        if not slopes:
+            return points
+        slope = statistics.median(slopes)
+        intercept = statistics.median(y - slope * x for x, y in zip(xs, ys))
+        residuals = [y - (intercept + slope * x) for x, y in zip(xs, ys)]
+
+        tol = self.grade_return_tol_m
+        spike = self.grade_spike_m
+        max_width = max(200.0, lookahead)
+        flagged: List[Tuple[float, float, float]] = []
+        i = 0
+        while i < m:
+            if abs(residuals[i]) <= tol:
+                i += 1
+                continue
+            sign = 1.0 if residuals[i] > 0 else -1.0
+            j = i
+            while j + 1 < m and residuals[j + 1] * sign > tol:
+                j += 1
+            before_ok = i > 0 and abs(residuals[i - 1]) <= tol
+            after_ok = j + 1 < m and abs(residuals[j + 1]) <= tol
+            peak = max(abs(residuals[k]) for k in range(i, j + 1))
+            width = xs[j] - xs[i]
+            if before_ok and after_ok and peak >= spike and width <= max_width:
+                flagged.append((xs[i], xs[j], sign))
+            i = j + 1
+        if not flagged:
+            return points
+
+        # Replace flagged profile elevations by the fitted baseline line.
+        for p in points:
+            for x0, x1, sign in flagged:
+                if x0 - step <= p.distance_m <= x1 + step:
+                    base = intercept + slope * p.distance_m
+                    residual = float(p.ele) - base
+                    if sign * residual > tol * 0.5 or (x0 <= p.distance_m <= x1):
+                        p.ele = base
+                    break
+        return points
+
     def _grade_profile_points(self, reach_m: float) -> Tuple[List[GpxPoint], float]:
         """Known elevation profile around the current position.
 
@@ -1131,6 +1255,7 @@ class FreeRoamRide:
             if i == current_index:
                 cur_pos_distance = total
             points.append(GpxPoint(lat=lat, lon=lon, ele=ele, distance_m=total))
+        points = self._filter_grade_profile_artefacts(points, cur_pos_distance, reach_m)
         return points, cur_pos_distance
 
     def grade_pct(self, window_m: float = DEFAULT_GRADE_WINDOW_M) -> float:

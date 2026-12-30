@@ -503,8 +503,12 @@ moves more than 10% off-center.
    the actually ridden track behind the rider and the selected/default way
    ahead (not arbitrary side roads), and OSM nodes along the loaded GPX track
    use the GPX track's own elevations instead of the noisier DEM lookup. Away
-   from the GPX track the elevation comes from the Open-Meteo/Copernicus DEM;
-   if that is too noisy for a side trip, increase the **Grade averaging
+   from the GPX track the elevation comes from the Open-Meteo/Copernicus DEM.
+   A look-ahead artefact filter checks the elevation profile up to the next
+   junction: a short bump that exceeds roughly 5 m above the robust local
+   trend and returns to within about 2 m of that trend within 150 m is ignored
+   and replaced by the trend line, while real climbs that stay high are kept.
+   If DEM noise still matters for a side trip, increase the **Grade averaging
    interval** in **User data**.
 6. **Pause** sets 25 W, **Stop** releases control, stops the CSV recording and
    writes a GPX file (`free_roam_*.gpx` in the recording folder) containing
