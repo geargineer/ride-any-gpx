@@ -112,6 +112,7 @@ RED = "#ff5f5f"
 YELLOW = "#ffc857"
 CYAN = "#5ee0d6"
 PINK = "#ff7ab6"
+LIGHT_BLUE = "#8fd3ff"
 
 # ttk.Button has no -height option in Tk 8.6; vertical padding gives ~3x height.
 GEAR_BUTTON_PADDING = (8, 24)
@@ -1697,6 +1698,11 @@ class DaumApp(tk.Tk):
             justify="left", anchor="w", font=self._fr_hr_font,
         )
         self.fr_cadence_label.pack(side="left", padx=(36, 0))
+        self.fr_grade_label = tk.Label(
+            secondary, text="GRADE --.- %", bg=PANEL, fg=LIGHT_BLUE,
+            justify="left", anchor="w", font=self._fr_hr_font,
+        )
+        self.fr_grade_label.pack(side="left", padx=(36, 0))
         self._fr_live_font = tkfont.Font(font=self._large_readable_font())
         self.fr_live_label = tk.Label(
             stats, text="POWER -- W    DIST -- km    SPEED -- km/h",
@@ -3669,6 +3675,7 @@ class DaumApp(tk.Tk):
                 else self._computed_speed_kmh()
         hr_label = getattr(self, "fr_hr_label", None)
         cad_label = getattr(self, "fr_cadence_label", None)
+        grade_label = getattr(self, "fr_grade_label", None)
         if hr_label is not None:
             hr_label.config(text=f"HEARTRATE {hr if hr else '--'} bpm")
         if cad_label is not None:
@@ -3676,16 +3683,20 @@ class DaumApp(tk.Tk):
         label.config(
             text=f"POWER {power_w} W    DIST {dist_km:.2f} km    SPEED {speed:.1f} km/h"
         )
+        grade_text = "GRADE --.- %"
         if ride is not None:
             if point is None:
                 point = ride.position(window_m=self._grade_window_m())
             if point is not None:
                 self._fr_last_grade_pct = float(point.grade_pct)
+                grade_text = f"GRADE {float(point.grade_pct):+.1f} %"
             self._update_resistance_calculation(
                 point=point,
                 speed=float(data.speed_kmh) if (self.virtual_mode and data is not None) else None,
                 grade_pct=float(point.grade_pct) if point is not None else 0.0,
             )
+        if grade_label is not None:
+            grade_label.config(text=grade_text)
         self._fit_free_roam_live_font()
 
     def _fit_free_roam_live_font(self) -> None:
@@ -6730,12 +6741,13 @@ class DaumApp(tk.Tk):
         info_label = getattr(self, "fr_info_label", None)
         hr_label = getattr(self, "fr_hr_label", None)
         cad_label = getattr(self, "fr_cadence_label", None)
+        grade_label = getattr(self, "fr_grade_label", None)
         mini = getattr(self, "fr_mini_profile", None)
         live_font = getattr(self, "_fr_live_font", None)
         hr_font = getattr(self, "_fr_hr_font", None)
         info_font = getattr(self, "_fr_info_font", None)
-        if not all((stats, live_label, info_label, hr_label, cad_label, mini,
-                    live_font, hr_font, info_font)):
+        if not all((stats, live_label, info_label, hr_label, cad_label,
+                    grade_label, mini, live_font, hr_font, info_font)):
             return
         if not stats.winfo_ismapped():
             return
@@ -6756,7 +6768,8 @@ class DaumApp(tk.Tk):
             live_font, [live_label.cget("text")], live_budget, 28, 8
         )
         hr_size = self._choose_font_size(
-            hr_font, [hr_label.cget("text"), cad_label.cget("text")],
+            hr_font,
+            [hr_label.cget("text"), cad_label.cget("text"), grade_label.cget("text")],
             stats_w - 28, 22, 8,
         )
         hr_size = min(hr_size, live_size + 2)

@@ -424,8 +424,9 @@ view). Below the header one single-line panel combines the OSM controls
 (**Download map**, **Zoom**, **Reload map**) with all Mapillary controls
 (token, **Save**, **Fetch now**, **Open image**, **Auto**, **Radius m**).
 Under it are equally sized OSM map and Mapillary panes above a full-width
-stats panel (live HEARTRATE/CADENCE and one-row POWER/DIST/SPEED with the
-compact altitude profile), with the right-hand Nearest webcam / Free-Roam ride
+stats panel (live HEARTRATE/CADENCE/GRADE - current grade in percent in light
+blue - and one-row POWER/DIST/SPEED with the compact altitude profile), with
+the right-hand Nearest webcam / Free-Roam ride
 / Virtual rider column beside it. The current position is shown with the same
 red crosshair marker as in the GPX route OSM map (the selected start point
 before a ride starts, the live rider position while riding). Re-enabling
