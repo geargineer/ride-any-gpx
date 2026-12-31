@@ -49,13 +49,18 @@ tested without a bike.
     the rider (merged while riding). The Overpass query also includes highway
     ways connected to the boundary nodes of each area, so junctions at the
     edge of a cached area are complete and are not mistaken for dead ends
-    (old cache files are refreshed automatically). Missing node elevations are
-    filled from
-    the shared Open-Meteo / Copernicus DEM elevation lookup (cached locally,
-    with pacing and retry/backoff). If the elevation service is still
-    unavailable, remaining OSM nodes are interpolated along the road network
-    from known/GPX elevations instead of being treated as 0 m, so altitude
-    and grade stay continuous.
+    (old cache files are refreshed automatically). Free-Roam elevation uses
+    **Copernicus DEM GLO-30** (~30 m, 1 arc-second) with a low-memory reader:
+    only the small TIFF header and overlapping 1024 px Cloud-Optimised GeoTIFF
+    tiles are fetched via HTTP Range, decoded for the requested rows/columns,
+    and kept as a tiny native-resolution crop per OSM area (a few hundred KB
+    at most; never a full 43 MB parent tile). Compressed internal tiles are
+    cached in `~/.cache/daum_ergometer/dem/glo30` (bounded to about 96 MB).
+    If GLO-30 is unavailable, the app falls back to the shared Open-Meteo /
+    Copernicus GLO-90 lookup (cached locally, with pacing and retry/backoff).
+    If both are unavailable, remaining OSM nodes are interpolated along the
+    road network from known/GPX elevations instead of being treated as 0 m,
+    so altitude and grade stay continuous.
   - Configurable allowed highway types (default: `primary`, `secondary`,
     `tertiary`, `unclassified`, `service`, `cycleway`) and a Free-Roam way
     highlight color (default light blue `#8fd3ff`), plus a separate GPX route
@@ -441,7 +446,8 @@ moves more than 10% off-center.
    fitted to the route) and its current/start point is the Free-Roam starting
    point. OSM ways around the start are fetched automatically from Overpass
    (`https://overpass-api.de/api/interpreter`, with a fallback server, cached
-   for 7 days in `~/.cache/daum_ergometer/osm_ways`); further ways are
+   for 7 days in `~/.cache/daum_ergometer/osm_ways`; GLO-30 tiles are cached
+   in `~/.cache/daum_ergometer/dem/glo30`); further ways are
    prefetched in the background along the GPX route ahead and around the rider
    as needed, and merged into the loaded graph while riding. The start
    lat/lon fields, **Load OSM area**, **Reload OSM** and **Use GPX start**
@@ -503,11 +509,21 @@ moves more than 10% off-center.
    the actually ridden track behind the rider and the selected/default way
    ahead (not arbitrary side roads), and OSM nodes along the loaded GPX track
    use the GPX track's own elevations instead of the noisier DEM lookup. Away
-   from the GPX track the elevation comes from the Open-Meteo/Copernicus DEM.
+   from the GPX track the elevation comes from Copernicus DEM **GLO-30**
+   (with Open-Meteo/GLO-90 as fallback). For non-GPX sections ahead of the
+   rider, the road polyline is sampled bilinearly from the local GLO-30 crop
+   every ~20 m (15–25 m) instead of only at OSM nodes; GPX-matched segments
+   keep exact linear GPX interpolation. This sampling is bounded to the
+   dynamic forward grade profile (the Gaussian window plus margin) and
+   follows the currently selected/default way, so it stops at a dead end,
+   recalculates immediately when a junction choice changes, and stays well
+   below a millisecond per grade update even on a low-power laptop.
    A look-ahead artefact filter checks the elevation profile up to the next
    junction: a short bump that exceeds roughly 5 m above the robust local
-   trend and returns to within about 2 m of that trend within 150 m is ignored
-   and replaced by the trend line, while real climbs that stay high are kept.
+   trend and returns to within about 2 m of that trend is ignored and
+   replaced by the trend line, while real climbs that stay high are kept.
+   The look-ahead is 100 m at low speed and grows with speed to cover about
+   20 seconds (never beyond the next junction or available forward profile).
    If DEM noise still matters for a side trip, increase the **Grade averaging
    interval** in **User data**.
 6. **Pause** sets 25 W, **Stop** releases control, stops the CSV recording and

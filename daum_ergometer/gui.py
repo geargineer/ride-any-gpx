@@ -45,6 +45,7 @@ from .free_roam import (
     FreeRoamRouteAdapter,
     OsmNetwork,
     apply_gpx_elevations,
+    build_dem_grid,
     default_osm_cache_dir,
     enrich_node_elevations,
     fetch_osm_area,
@@ -2181,15 +2182,27 @@ class DaumApp(tk.Tk):
         def worker():
             try:
                 nodes, ways, _path = fetch_osm_area(lat, lon, force=force)
-                source = enrich_node_elevations(nodes)
+                # Low-memory GLO-30: fetch only the overlapping 1024 px COG
+                # tiles and keep a tiny native-resolution crop per OSM area.
+                # If GLO-30 is unavailable, fall back to Open-Meteo GLO-90.
+                dem_grid = None
+                try:
+                    dem_grid = build_dem_grid(nodes)
+                except Exception:
+                    dem_grid = None
+                source = enrich_node_elevations(nodes, dem_grid=dem_grid)
                 # Where OSM nodes lie on/near the loaded GPX track, use the
                 # GPX track's elevation instead of the noisy DEM lookup.  This
                 # makes the Free-Roam grade match the smooth GPX-route grade.
                 if gpx_elevation_points:
                     apply_gpx_elevations(nodes, gpx_elevation_points)
-                self._fr_queue.put(("area", gen, nodes, ways, source, None))
+                self._fr_queue.put(
+                    ("area", gen, nodes, ways, source, None, dem_grid)
+                )
             except Exception as exc:
-                self._fr_queue.put(("area", gen, None, None, "", str(exc)))
+                self._fr_queue.put(
+                    ("area", gen, None, None, "", str(exc), None)
+                )
 
         try:
             threading.Thread(target=worker, name="FreeRoamOSM", daemon=True).start()
@@ -2267,7 +2280,7 @@ class DaumApp(tk.Tk):
         """Apply completed OSM area loads on the Tk main thread."""
         try:
             while True:
-                kind, gen, nodes, ways, source, error = self._fr_queue.get_nowait()
+                kind, gen, nodes, ways, source, error, dem_grid = self._fr_queue.get_nowait()
                 if kind != "area" or gen != self._fr_load_gen:
                     continue
                 self._fr_load_inflight = False
@@ -2295,7 +2308,8 @@ class DaumApp(tk.Tk):
                 merged = False
                 if reset or self.free_roam_network is None:
                     self.free_roam_network = OsmNetwork(
-                        nodes, ways, allowed, elevation_source=source
+                        nodes, ways, allowed, elevation_source=source,
+                        dem_grid=dem_grid,
                     )
                     self._fr_loaded_centers = []
                     if not self.free_roam_running:
@@ -2307,9 +2321,11 @@ class DaumApp(tk.Tk):
                     lock = getattr(ride, "_lock", None) if ride is not None else None
                     if lock is not None:
                         with lock:
-                            net.add_data(nodes, ways, elevation_source=source)
+                            net.add_data(nodes, ways, elevation_source=source,
+                                         dem_grid=dem_grid)
                     else:
-                        net.add_data(nodes, ways, elevation_source=source)
+                        net.add_data(nodes, ways, elevation_source=source,
+                                     dem_grid=dem_grid)
                 self._fr_loaded_centers.append((req_lat, req_lon))
                 ridable = len(self.free_roam_network.allowed_way_list())
                 if not prefetch:

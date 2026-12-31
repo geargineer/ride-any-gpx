@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from .dem import HeightGrid, get_glo30_dem
 from .gpx import GpxPoint, gaussian_grade_pct, haversine_m
 from .resistance import DEFAULT_GRADE_WINDOW_M
 
@@ -51,10 +52,18 @@ CACHE_VERSION = 2
 APPROACH_M = 40.0  # show numbered options when this close to a junction
 # Free-Roam grade artefact filter: a short elevation bump that returns to the
 # local trend before the next junction is treated as DEM/GPX-noise and ignored.
-GRADE_ARTEFACT_LOOKAHEAD_M = 150.0
+# The look-ahead is at least 100 m and grows with speed to cover 20 seconds
+# (bounded by the next junction and the available forward grade profile).
+GRADE_ARTEFACT_LOOKAHEAD_M = 100.0
+GRADE_LOOKAHEAD_SECONDS = 20.0
 GRADE_ARTEFACT_SPIKE_M = 5.0
 GRADE_ARTEFACT_RETURN_M = 2.0
 GRADE_ARTEFACT_GRID_M = 8.0
+# Dense polyline sampling for DEM-derived Free-Roam sections (GLO-30 has ~30 m
+# cells, so 20 m sampling captures the road curvature without wasting CPU).
+PROFILE_DEM_STEP_M = 20.0
+FREE_ROAM_DEM_PAD_M = 600.0  # crop pad around the loaded OSM ways
+MAX_DEM_GRIDS = 64  # bounded list of small crops kept on OsmNetwork
 
 
 def default_osm_cache_dir() -> str:
@@ -191,6 +200,7 @@ def apply_gpx_elevations(
             a = pts[best_i]
             b = pts[best_i + 1]
             node.ele = a[2] + (b[2] - a[2]) * best_t
+            node.ele_source = "gpx"
             updated += 1
     return updated
 
@@ -227,6 +237,7 @@ class OsmNode:
     lat: float
     lon: float
     ele: Optional[float] = None
+    ele_source: str = ""  # "gpx", "glo30", "osm", "interpolated", ...
 
 
 @dataclass
@@ -292,7 +303,10 @@ def parse_overpass(payload: dict) -> Tuple[Dict[int, OsmNode], Dict[int, OsmWay]
                 ele = float(tags.get("ele"))
             except (TypeError, ValueError):
                 pass
-            nodes[eid] = OsmNode(id=eid, lat=lat, lon=lon, ele=ele)
+            nodes[eid] = OsmNode(
+                id=eid, lat=lat, lon=lon, ele=ele,
+                ele_source="osm" if ele is not None else "",
+            )
         elif kind == "way":
             tags = elem.get("tags") or {}
             highway = str(tags.get("highway") or "")
@@ -332,6 +346,7 @@ def fetch_osm_area(
                 nodes = {int(k): OsmNode(
                     id=int(k), lat=float(v["lat"]), lon=float(v["lon"]),
                     ele=v.get("ele"),
+                    ele_source="osm" if v.get("ele") is not None else "",
                 ) for k, v in data.get("nodes", {}).items()}
                 ways = {int(k): OsmWay.from_dict(v) for k, v in data.get("ways", {}).items()}
                 if nodes and ways:
@@ -373,65 +388,146 @@ def fetch_osm_area(
     return nodes, ways, path
 
 
+def build_dem_grid(
+    nodes: Dict[int, OsmNode],
+    pad_m: float = FREE_ROAM_DEM_PAD_M,
+    dem=None,
+) -> Optional[HeightGrid]:
+    """Read a small Copernicus GLO-30 crop covering all ``nodes``.
+
+    The returned grid is native-resolution (~30 m), padded so nearby forward
+    look-ahead remains covered.  Raises ``DemUnavailable`` (or any network
+    error) if GLO-30 cannot be read; callers fall back to Open-Meteo.
+    """
+    if not nodes:
+        return None
+    lats = [float(n.lat) for n in nodes.values()]
+    lons = [float(n.lon) for n in nodes.values()]
+    reader = dem if dem is not None else get_glo30_dem()
+    return reader.read_crop(
+        (min(lats), min(lons), max(lats), max(lons)), pad_m=pad_m
+    )
+
+
+def _load_elevation_cache(path: str) -> Dict[str, float]:
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if isinstance(loaded, dict):
+            return {str(k): float(v) for k, v in loaded.items()}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_elevation_cache(path: str, cache: Dict[str, float]) -> None:
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(cache, fh, separators=(",", ":"))
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
 def enrich_node_elevations(
     nodes: Dict[int, OsmNode],
     cache_dir: Optional[str] = None,
     fetcher: Optional[Callable[[List[Tuple[float, float]]], Tuple[List[float], str]]] = None,
+    dem_grid: Optional[HeightGrid] = None,
 ) -> str:
-    """Fill missing node elevations using the shared GPX elevation lookup.
+    """Fill node elevations from GLO-30 first, then the shared API fallback.
 
-    Results are cached on disk per rounded coordinate so panning/restarting
-    does not repeatedly hammer the elevation API.
+    * A supplied (or prebuilt) GLO-30 :class:`HeightGrid` is sampled
+      bilinearly for every node without an elevation; results go into
+      ``elevations_glo30.json`` so old GLO-90 API cache entries do not mask
+      the upgrade.
+    * Nodes outside the GLO-30 crop (or all nodes if GLO-30 failed) fall back
+      to the existing ``elevations.json`` cache / Open-Meteo GLO-90 lookup.
+    * Results are cached on disk per rounded coordinate so panning/restarting
+      does not repeatedly download or query elevations.
     """
     cache_dir = cache_dir or default_osm_cache_dir()
     os.makedirs(cache_dir, exist_ok=True)
-    elev_cache_path = os.path.join(cache_dir, "elevations.json")
-    cache: Dict[str, float] = {}
-    if os.path.exists(elev_cache_path):
-        try:
-            with open(elev_cache_path, "r", encoding="utf-8") as fh:
-                loaded = json.load(fh)
-            if isinstance(loaded, dict):
-                cache = {str(k): float(v) for k, v in loaded.items()}
-        except Exception:
-            cache = {}
-    missing = []
+    glo30_cache_path = os.path.join(cache_dir, "elevations_glo30.json")
+    legacy_cache_path = os.path.join(cache_dir, "elevations.json")
+    glo30_cache = _load_elevation_cache(glo30_cache_path)
+    legacy_cache = _load_elevation_cache(legacy_cache_path)
+    glo30_dirty = False
+    legacy_dirty = False
+    glo30_count = 0
+    legacy_count = 0
+    missing: List[Tuple[OsmNode, str]] = []
+
     for node in nodes.values():
         key = f"{node.lat:.6f},{node.lon:.6f}"
-        cached = cache.get(key)
-        if cached is not None:
-            node.ele = cached
-        elif node.ele is None:
-            missing.append((node, key))
-    if not missing:
-        return "cached / GPX"
-    if fetcher is None:
-        from .gpx import _elevations_from_open_meteo
-        fetcher = _elevations_from_open_meteo
-    source = "Open-Meteo / Copernicus DEM"
-    fetched_any = False
-    for start in range(0, len(missing), 100):
-        chunk = missing[start:start + 100]
-        try:
-            values, source = fetcher([(n.lat, n.lon) for n, _ in chunk])
-        except Exception:
-            break
-        fetched_any = True
-        for (node, key), value in zip(chunk, values):
-            node.ele = float(value)
-            cache[key] = float(value)
-        if start + 100 < len(missing):
-            time.sleep(0.15)
-    if not fetched_any:
-        source = "unresolved (DEM unavailable)"
-    try:
-        tmp = elev_cache_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(cache, fh, separators=(",", ":"))
-        os.replace(tmp, elev_cache_path)
-    except OSError:
-        pass
-    return source
+        cached_g30 = glo30_cache.get(key)
+        if cached_g30 is not None:
+            node.ele = cached_g30
+            node.ele_source = "glo30"
+            glo30_count += 1
+            continue
+        if node.ele is None and dem_grid is not None:
+            value = dem_grid.sample(node.lat, node.lon)
+            if value is not None and math.isfinite(value):
+                node.ele = float(value)
+                node.ele_source = "glo30"
+                glo30_cache[key] = float(value)
+                glo30_dirty = True
+                glo30_count += 1
+                continue
+        if node.ele is not None:
+            continue  # OSM <ele> or an already supplied elevation
+        cached_legacy = legacy_cache.get(key)
+        if cached_legacy is not None:
+            node.ele = cached_legacy
+            node.ele_source = "glo90_cache"
+            legacy_count += 1
+            continue
+        missing.append((node, key))
+
+    source = ""
+    fallback_fetched = False
+    if missing:
+        if fetcher is None:
+            from .gpx import _elevations_from_open_meteo
+            fetcher = _elevations_from_open_meteo
+        source = "Open-Meteo / Copernicus DEM"
+        for start in range(0, len(missing), 100):
+            chunk = missing[start:start + 100]
+            try:
+                values, source = fetcher([(n.lat, n.lon) for n, _ in chunk])
+            except Exception:
+                break
+            fallback_fetched = True
+            for (node, key), value in zip(chunk, values):
+                node.ele = float(value)
+                node.ele_source = "glo90"
+                legacy_cache[key] = float(value)
+                legacy_dirty = True
+            if start + 100 < len(missing):
+                time.sleep(0.15)
+
+    if glo30_dirty:
+        _save_elevation_cache(glo30_cache_path, glo30_cache)
+    if legacy_dirty:
+        _save_elevation_cache(legacy_cache_path, legacy_cache)
+
+    if glo30_count:
+        if fallback_fetched:
+            return f"Copernicus GLO-30 + {source}"
+        if legacy_count:
+            return "Copernicus GLO-30 + cached GLO-90"
+        return "Copernicus GLO-30 DEM"
+    if fallback_fetched:
+        return source
+    if legacy_count:
+        return "cached / GPX" if not missing else "cached / GPX (partial)"
+    if missing:
+        return "unresolved (DEM unavailable)"
+    return "cached / GPX"
 
 
 @dataclass
@@ -521,6 +617,7 @@ class OsmNetwork:
         ways: Optional[Dict[int, OsmWay]] = None,
         allowed_highways: Optional[Iterable[str]] = None,
         elevation_source: str = "",
+        dem_grid: Optional[HeightGrid] = None,
     ) -> None:
         self.nodes: Dict[int, OsmNode] = dict(nodes or {})
         self.ways: Dict[int, OsmWay] = dict(ways or {})
@@ -528,11 +625,35 @@ class OsmNetwork:
             allowed_highways if allowed_highways is not None else DEFAULT_ALLOWED_HIGHWAYS
         )
         self.elevation_source = elevation_source
+        self.dem_grids: List[HeightGrid] = []
         self._way_s: Dict[int, List[float]] = {}
         self._node_ways: Dict[int, List[Tuple[int, int]]] = {}
         self._fallback_ele = 0.0
+        self._add_dem_grid(dem_grid)
         self._rebuild()
         self.fill_missing_elevations()
+
+    def _add_dem_grid(self, grid: Optional[HeightGrid]) -> None:
+        """Attach a small GLO-30 crop (bounded list; oldest dropped first)."""
+        if grid is None:
+            return
+        key = (round(grid.lat_top, 7), round(grid.lon_left, 7),
+               grid.width, grid.height)
+        for existing in self.dem_grids:
+            if (round(existing.lat_top, 7), round(existing.lon_left, 7),
+                    existing.width, existing.height) == key:
+                return
+        self.dem_grids.append(grid)
+        if len(self.dem_grids) > MAX_DEM_GRIDS:
+            del self.dem_grids[0:len(self.dem_grids) - MAX_DEM_GRIDS]
+
+    def dem_elevation_at(self, lat: float, lon: float) -> Optional[float]:
+        """Bilinearly sample the most recent matching GLO-30 crop, if any."""
+        for grid in reversed(self.dem_grids):
+            value = grid.sample(lat, lon)
+            if value is not None:
+                return value
+        return None
 
     def fill_missing_elevations(self) -> int:
         """Interpolate elevations for nodes left without one (e.g. DEM failure).
@@ -621,6 +742,7 @@ class OsmNetwork:
             val = values.get(nid)
             if val is not None:
                 self.nodes[nid].ele = float(val)
+                self.nodes[nid].ele_source = "interpolated"
                 updated += 1
         return updated
 
@@ -651,6 +773,7 @@ class OsmNetwork:
         nodes: Dict[int, OsmNode],
         ways: Dict[int, OsmWay],
         elevation_source: str = "",
+        dem_grid: Optional[HeightGrid] = None,
     ) -> int:
         """Merge another OSM fetch into this graph (used while riding).
 
@@ -665,6 +788,7 @@ class OsmNetwork:
                 self.nodes[nid] = node
             elif existing.ele is None and node.ele is not None:
                 existing.ele = node.ele
+                existing.ele_source = node.ele_source
         added = 0
         for wid, way in ways.items():
             if wid not in self.ways:
@@ -672,6 +796,7 @@ class OsmNetwork:
                 added += 1
         if elevation_source and not self.elevation_source:
             self.elevation_source = elevation_source
+        self._add_dem_grid(dem_grid)
         self._rebuild()
         self.fill_missing_elevations()
         return added
@@ -750,9 +875,19 @@ class OsmNetwork:
                     return None
                 ea = a.ele if a.ele is not None else self._fallback_ele
                 eb = b.ele if b.ele is not None else self._fallback_ele
-                return (a.lat + (b.lat - a.lat) * t,
-                        a.lon + (b.lon - a.lon) * t,
-                        ea + (eb - ea) * t)
+                lat = a.lat + (b.lat - a.lat) * t
+                lon = a.lon + (b.lon - a.lon) * t
+                if a.ele_source == "gpx" and b.ele_source == "gpx":
+                    ele = ea + (eb - ea) * t
+                else:
+                    # Sample the dense GLO-30 crop along the road segment so
+                    # position/altitude and recorded ride history vary smoothly
+                    # between OSM nodes.  GPX-matched segments keep exact GPX
+                    # interpolation.
+                    sampled = self.dem_elevation_at(lat, lon)
+                    ele = (sampled if sampled is not None
+                           else ea + (eb - ea) * t)
+                return (lat, lon, ele)
         return None
 
     def nearest_point(
@@ -840,18 +975,34 @@ class OsmNetwork:
         ]
         return Crossing(node_id, current_heading_deg, options)
 
-    def _walk_profile(
+    def _profile_source_on_way(self, way_id: int, pos_m: float) -> str:
+        """Source tag of the point at ``pos_m`` (gpx only if both ends gpx)."""
+        way = self.ways.get(way_id)
+        s = self._way_s.get(way_id)
+        if way is None or not s or len(s) != len(way.nodes):
+            return ""
+        pos_m = max(0.0, min(s[-1], float(pos_m)))
+        for i in range(1, len(s)):
+            if pos_m <= s[i] or i == len(s) - 1:
+                span = max(1e-6, s[i] - s[i - 1])
+                t = (pos_m - s[i - 1]) / span
+                a = self.nodes.get(way.nodes[i - 1])
+                b = self.nodes.get(way.nodes[i])
+                if a is None or b is None:
+                    return ""
+                if t <= 1e-9:
+                    return a.ele_source or ""
+                if t >= 1.0 - 1e-9:
+                    return b.ele_source or ""
+                return "gpx" if (a.ele_source == "gpx"
+                                 and b.ele_source == "gpx") else ""
+        return ""
+
+    def _walk_profile_ext(
         self, way_id: int, pos_m: float, direction: int, reach_m: float,
         choice_fn: Optional[Callable[[int, "Crossing"], Optional[int]]] = None,
-    ) -> List[Tuple[float, float, float]]:
-        """Walk ``reach_m`` along the graph in one direction.
-
-        Without ``choice_fn`` the first (straightest) option is followed at each
-        junction (old behaviour, also used for the static part before the ride
-        start).  With ``choice_fn(node_id, crossing)`` the caller can supply the
-        rider's selected/default way at each junction; returning ``None`` stops
-        the walk there.
-        """
+    ) -> List[Tuple[float, float, float, str]]:
+        """Walk like :meth:`_walk_profile`, keeping each point's source tag."""
         way = self.ways.get(way_id)
         s = self._way_s.get(way_id)
         if way is None or not s or len(s) != len(way.nodes):
@@ -860,7 +1011,10 @@ class OsmNetwork:
         first = self.point_on_way(way_id, pos_m)
         if first is None:
             return []
-        coords: List[Tuple[float, float, float]] = [first]
+        coords: List[Tuple[float, float, float, str]] = [
+            (first[0], first[1], first[2],
+             self._profile_source_on_way(way_id, pos_m))
+        ]
         cur_way, cur_dir, cur_pos = way_id, 1 if direction >= 0 else -1, pos_m
         traveled = 0.0
         last_node: Optional[int] = None
@@ -908,7 +1062,8 @@ class OsmNetwork:
             if node is None:
                 break
             coords.append((node.lat, node.lon,
-                           node.ele if node.ele is not None else coords[-1][2]))
+                           node.ele if node.ele is not None else coords[-1][2],
+                           node.ele_source or ""))
             traveled += seg
             cur_pos = s[next_idx]
             if traveled >= reach_m:
@@ -934,6 +1089,72 @@ class OsmNetwork:
                             cur_way, cur_dir, cur_pos = opt.way_id, opt.direction, s_node
                             last_node = nid
         return coords
+
+    def _walk_profile(
+        self, way_id: int, pos_m: float, direction: int, reach_m: float,
+        choice_fn: Optional[Callable[[int, "Crossing"], Optional[int]]] = None,
+    ) -> List[Tuple[float, float, float]]:
+        """Walk ``reach_m`` along the graph in one direction.
+
+        Without ``choice_fn`` the first (straightest) option is followed at each
+        junction (old behaviour, also used for the static part before the ride
+        start).  With ``choice_fn(node_id, crossing)`` the caller can supply the
+        rider's selected/default way at each junction; returning ``None`` stops
+        the walk there.
+        """
+        return [(lat, lon, ele) for lat, lon, ele, _src in
+                self._walk_profile_ext(way_id, pos_m, direction, reach_m, choice_fn)]
+
+    def densify_profile(
+        self, coords: Sequence[Sequence], step_m: float = PROFILE_DEM_STEP_M
+    ) -> List[Tuple[float, float, float]]:
+        """Sample DEM-derived polyline segments every ~``step_m`` metres.
+
+        GPX-matched segments (both endpoints tagged ``gpx``) keep their exact
+        linearly interpolated GPX elevations, so ground-truth GPX sections are
+        not degraded by the DEM.  Other segments are sampled bilinearly from
+        the small GLO-30 crops attached to this network and fall back to node
+        interpolation when no crop covers a point.  Without any DEM crop the
+        input points are returned unchanged.
+        """
+        if not coords:
+            return []
+        src = lambda pt: (pt[3] if len(pt) > 3 else "")
+        if not self.dem_grids:
+            return [(float(p[0]), float(p[1]), float(p[2])) for p in coords]
+        step = max(5.0, float(step_m))
+        first = coords[0]
+        first_src = src(first)
+        if first_src == "gpx":
+            first_ele = float(first[2])
+        else:
+            sampled = self.dem_elevation_at(float(first[0]), float(first[1]))
+            first_ele = sampled if sampled is not None else float(first[2])
+        out: List[Tuple[float, float, float]] = [
+            (float(first[0]), float(first[1]), first_ele)
+        ]
+        for i in range(len(coords) - 1):
+            a, b = coords[i], coords[i + 1]
+            seg = haversine_m(float(a[0]), float(a[1]), float(b[0]), float(b[1]))
+            if seg < 0.5:
+                continue
+            a_src, b_src = src(a), src(b)
+            if a_src == "gpx" and b_src == "gpx":
+                out.append((float(b[0]), float(b[1]), float(b[2])))
+                continue
+            n = max(1, int(math.ceil(seg / step)))
+            for k in range(1, n + 1):
+                t = k / n
+                lat = float(a[0]) + (float(b[0]) - float(a[0])) * t
+                lon = float(a[1]) + (float(b[1]) - float(a[1])) * t
+                if k == n and b_src == "gpx":
+                    ele: Optional[float] = float(b[2])
+                else:
+                    ele = self.dem_elevation_at(lat, lon)
+                if ele is None:
+                    ele = float(a[2]) + (float(b[2]) - float(a[2])) * t
+                out.append((lat, lon, float(ele)))
+        return out
 
     def grade_profile_points(
         self, way_id: int, pos_m: float, direction: int, reach_m: float
@@ -1015,6 +1236,7 @@ class FreeRoamRide:
                 self.pos_m = network.way_length_m(self.way_id) - self.pos_m
         self.traveled_m = 0.0
         self.elapsed_s = 0.0
+        self.speed_mps = 0.0
         self.started_at = datetime.now(timezone.utc)
         xyz0 = network.point_on_way(self.way_id, self.pos_m)
         self.start_point: Tuple[float, float, float] = (
@@ -1030,9 +1252,11 @@ class FreeRoamRide:
         # Static geometric profile behind the starting point (used only to
         # pad the grade window right at the start, before enough actual past
         # distance has been ridden).
-        bwd0 = network._walk_profile(self.way_id, self.pos_m, -self.direction, 1700.0)
+        bwd0 = network._walk_profile_ext(
+            self.way_id, self.pos_m, -self.direction, 1700.0
+        )
         self._start_back_coords: List[Tuple[float, float, float]] = (
-            list(bwd0[1:]) if len(bwd0) > 1 else []
+            network.densify_profile(bwd0[1:]) if len(bwd0) > 1 else []
         )
 
     def _way_heading(self, direction: int) -> Optional[float]:
@@ -1088,6 +1312,13 @@ class FreeRoamRide:
             return None
         return max(0.0, float(dist))
 
+    def _effective_lookahead_m(self) -> float:
+        """At least the configured distance, or ~20 s at the current speed."""
+        if self.grade_lookahead_m <= 0.0:
+            return 0.0
+        return max(self.grade_lookahead_m,
+                   max(0.0, self.speed_mps) * GRADE_LOOKAHEAD_SECONDS)
+
     def _filter_grade_profile_artefacts(
         self, points: List[GpxPoint], cur_pos_distance: float, reach_m: float
     ) -> List[GpxPoint]:
@@ -1099,9 +1330,11 @@ class FreeRoamRide:
         above the return tolerance whose peak exceeds the spike threshold and
         which returns to the line before the next junction / look-ahead limit
         is replaced by the baseline line.  Real climbs that do not return to
-        the previous trend are left untouched.
+        the previous trend are left untouched.  The look-ahead is at least the
+        configured distance (default 100 m) and grows with speed to cover
+        about 20 seconds, never beyond the next junction.
         """
-        lookahead = self.grade_lookahead_m
+        lookahead = self._effective_lookahead_m()
         if lookahead <= 0.0 or len(points) < 4:
             return points
         fwd_avail = points[-1].distance_m - cur_pos_distance
@@ -1201,12 +1434,17 @@ class FreeRoamRide:
         selected/default continuation, instead of guessing arbitrary roads in
         both directions.
         """
-        fwd = self.network._walk_profile(
+        fwd_ext = self.network._walk_profile_ext(
             self.way_id, self.pos_m, self.direction, reach_m,
             choice_fn=self._profile_forward_choice,
         )
-        if not fwd:
+        if not fwd_ext:
             return [], 0.0
+        # Dense DEM sampling only on the dynamic forward part (ridden history
+        # already consists of actual samples).  It stops at the next junction
+        # unless a selected/default continuation is known, in which case the
+        # sampled path follows that choice.
+        fwd = self.network.densify_profile(fwd_ext)
         current = fwd[0]
 
         # Build the path behind the current position (current -> past ...).
@@ -1544,6 +1782,7 @@ class FreeRoamRide:
         with self._lock:
             distance_m = max(0.0, float(distance_m))
             self.elapsed_s += max(0.0, float(dt_s))
+            self.speed_mps = max(0.0, float(speed_kmh) / 3.6)
             remaining = distance_m
             for _ in range(50):
                 # A stale preview whose junction is no longer visible is dropped;
